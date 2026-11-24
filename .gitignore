@@ -1,5 +1,6 @@
-/node_modules/
-/licenses.local.cjs
-/public/app.bundle.js
-/public/app.bundle.js.map
+**/node_modules/
+**/licenses.local.cjs
+**/public/app.bundle.js
+**/public/app.bundle.js.map
+.local-backup/
 *.log
