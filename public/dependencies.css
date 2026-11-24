@@ -1,0 +1,54 @@
+.primary-button { background: #7055df; border-color: #7055df; color: #fff; }
+.primary-button:hover { background: #6045d1; color: white; }
+.panel-tools { display: flex; align-items: center; gap: 14px; }
+.sample-link { color: #8a82a8; font-size: 10px; text-decoration: none; white-space: nowrap; }
+.sample-link:hover { color: #7055df; }
+#dependencies-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; padding: 10px 24px; background: #faf9ff; border-bottom: 1px solid #e7e3f4; font-size: 11px; }
+#reference-summary { font-weight: 600; color: #7055bf; }
+#reference-bindings { display: flex; flex-wrap: wrap; gap: 10px; }
+.reference-binding { display: flex; align-items: center; gap: 7px; color: #68728a; }
+.reference-binding select { height: 27px; font-size: 10px; background: white; }
+.reference-binding.unresolved { color: #b6771d; }
+.reference-binding.unresolved select { border-color: #ddb562; }
+.reference-dialog { width: min(1420px, 96vw); max-width: 96vw; height: 88vh; max-height: 96vh; padding: 0; border: 1px solid #3b395e; border-radius: 18px; background: #101324; color: #edf0ff; box-shadow: 0 30px 100px #0008; }
+.reference-dialog::backdrop { background: #0a0e22a6; backdrop-filter: blur(6px); }
+.reference-dialog[open] { display: flex; flex-direction: column; }
+.graph-heading { padding: 25px 30px 20px; display: flex; align-items: center; justify-content: space-between; gap: 20px; border-bottom: 1px solid #ffffff10; }
+.graph-eyebrow { color: #9d90f7; font-size: 10px; letter-spacing: 3px; }
+.graph-heading h2 { font-size: 23px; font-weight: 600; margin: 7px 0; }
+.graph-heading p { margin: 0; color: #929ab6; font-size: 11px; }
+.reference-dialog button, .reference-dialog select { color: #c8cce5; background: #20243a; border-color: #383d57; }
+.reference-dialog button:hover { color: white; border-color: #9380fa; background: #2c2c4c; }
+#close-reference-graph { width: 34px; font-size: 21px; padding: 0; }
+.graph-toolbar { display: flex; align-items: center; gap: 9px; padding: 14px 30px; font-size: 11px; }
+#graph-count { color: #969fbd; margin-right: auto; }
+.graph-legend { color: #8fa6b7; font-size: 10px; }
+.graph-legend i { display: inline-block; width: 6px; height: 6px; margin: 0 5px 0 12px; border-radius: 50%; background: #53d6bc; }
+.graph-legend i:last-of-type { background: #a68aff; }
+.graph-viewport { flex: 1; min-height: 0; overflow: auto; position: relative; background-color: #101525; background-image: radial-gradient(#73708a32 .7px, transparent .7px); background-size: 20px 20px; }
+#reference-canvas { display: block; margin: 12px auto 25px; max-width: none; }
+.graph-column-title { fill: #69738e; font: 11px "Microsoft YaHei", sans-serif; letter-spacing: 2px; }
+.graph-node { cursor: pointer; transition: opacity .2s; }
+.graph-node rect { fill: #1a2237; stroke: #35445e; stroke-width: 1; }
+.graph-node.layer-1 rect { fill: #142e31; stroke: #2c756d; }
+.graph-node.layer-2 rect { fill: #25203f; stroke: #67529f; }
+.graph-node:hover rect, .graph-node:focus rect { stroke: #d0c0ff; stroke-width: 2; filter: drop-shadow(0 0 8px #8c63ff44); }
+.node-dot { fill: #8da6c3; }
+.layer-1 .node-dot { fill: #51d6bb; }
+.layer-2 .node-dot { fill: #b495ff; }
+.node-book { fill: #a7b4c9; font: 10px "Microsoft YaHei", sans-serif; }
+.node-address { fill: #eef1ff; font: 600 15px Consolas, "Microsoft YaHei", monospace; }
+.node-formula { fill: #929fba; font: 10px Consolas, "Microsoft YaHei", monospace; }
+.graph-edge { fill: none; stroke: #41647a; stroke-width: 1.5; }
+.external-edge { stroke: #a08aee; stroke-width: 2; stroke-dasharray: 7 5; animation: flow 1.2s linear infinite; }
+.dimmed { opacity: .2; }
+.missing rect { stroke: #ad7d35 !important; stroke-dasharray: 4 3; }
+.missing .node-dot { fill: #e9b357; }
+#graph-empty { color: #8691b0; text-align: center; padding: 80px 20px; position: absolute; inset: 0; pointer-events: none; font-size: 13px; }
+#graph-details { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 18px; min-height: 80px; padding: 18px 30px; border-top: 1px solid #ffffff12; font-size: 11px; color: #9da6c5; }
+#graph-details strong { color: #e6dfff; font-size: 12px; }
+#graph-details code { overflow-wrap: anywhere; max-width: 100%; color: #80cdbb; }
+#graph-details button { margin-left: auto; }
+@keyframes flow { to { stroke-dashoffset: -24; } }
+@media (prefers-reduced-motion: reduce) { .external-edge { animation: none; } }
+@media (max-width: 760px) { .graph-heading, .graph-toolbar, #graph-details { padding: 15px; } .graph-toolbar { flex-wrap: wrap; } .graph-legend { display: none; } .panel-tools { gap: 7px; } #dependencies-toolbar { padding: 10px 12px; } }

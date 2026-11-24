@@ -1,0 +1,19 @@
+{
+  "date": "2026-11-24T02:22:09.149Z",
+  "checks": [
+    "Presence: source owner joins, duplicate roles deduplicated",
+    "Three workbooks; default single/range/multi-sheet/multi-source references",
+    "Sample workbook downloads are available",
+    "Book1 value edits leave existing source JSON untouched",
+    "Arbitrary source cell H12, new formula, remote edit and clearing propagate",
+    "Changing a reference to a new cell in the same source reloads only that source",
+    "Source calculated value, range SUM and combined formula refresh together",
+    "Book2 changes serialize Book2 once without reloading Book3 or echoing external cache updates",
+    "Book3 edits recalculate a cell on a second source sheet",
+    "Edited formulas discover sources, accept manual name and path mappings, and reuse them after reload",
+    "Reference graph: generated nodes, actual values, zoom, selection and locate",
+    "Presence removes disconnected source owner",
+    "Missing source sheet is labelled as cached; workbook without references shows empty graph"
+  ],
+  "errors": []
+}
