@@ -1,0 +1,28 @@
+{
+  "name": "spreadjs-cross-workbook-collaboration-demo",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "webpack --config webpack.config.cjs",
+    "start": "npm run build && node server.js"
+  },
+  "dependencies": {
+    "@grapecity-software/js-collaboration": "19.1.4",
+    "@grapecity-software/js-collaboration-client": "19.1.4",
+    "@grapecity-software/js-collaboration-ot": "19.1.4",
+    "@grapecity-software/js-collaboration-ot-client": "19.1.4",
+    "@grapecity-software/js-collaboration-presence": "19.1.4",
+    "@grapecity-software/js-collaboration-presence-client": "19.1.4",
+    "@grapecity-software/spread-sheets": "19.1.4",
+    "@grapecity-software/spread-sheets-collaboration": "19.1.4",
+    "@grapecity-software/spread-sheets-collaboration-addon": "19.1.4",
+    "@grapecity-software/spread-sheets-collaboration-client": "19.1.4"
+  },
+  "devDependencies": {
+    "css-loader": "7.1.4",
+    "style-loader": "4.0.0",
+    "webpack": "5.109.2",
+    "webpack-cli": "7.2.2"
+  }
+}
