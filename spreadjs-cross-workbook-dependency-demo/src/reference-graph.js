@@ -19,7 +19,7 @@ function address(info) {
 }
 const clip = (text, length) => text.length > length ? text.slice(0, length - 1) + '…' : text;
 
-export function createReferenceGraph(workbooks, resolveSource) {
+export function createReferenceGraph(workbooks, resolveSource, bookNames, expandBook) {
     const dialog = document.getElementById('reference-dialog');
     const canvas = document.getElementById('reference-canvas');
     const filter = document.getElementById('graph-filter');
@@ -47,7 +47,7 @@ export function createReferenceGraph(workbooks, resolveSource) {
             if (filter.value && filter.value !== ref.name + '|' + (ref.filePath || '')) continue;
             for (const item of ref.items || []) {
                 if (!item.target) continue;
-                const destination = addNode('book1', item.target, 2, 'Book1.xlsx');
+                const destination = addNode(ref.targetId, item.target, 2, bookNames[ref.targetId]);
                 const sources = Array.isArray(item.source) ? item.source : [item.source];
                 for (const info of sources.filter(Boolean)) {
                     totalEdges++;
@@ -153,6 +153,7 @@ export function createReferenceGraph(workbooks, resolveSource) {
             const button = document.createElement('button');
             button.textContent = '定位到工作表 ↗';
             button.addEventListener('click', () => {
+                expandBook(node.key);
                 const workbook = workbooks[node.key];
                 workbook.setActiveSheet(node.info.sheetName);
                 const sheet = workbook.getActiveSheet();

@@ -1,176 +1,118 @@
 import * as GC from '@grapecity-software/spread-sheets';
-import { OpType } from '@grapecity-software/spread-sheets-collaboration-client';
 import { createReferenceGraph } from './reference-graph.js';
 import '../public/dependencies.css';
 
-// Keep the original path in each identity so equally named files can be bound
-// to different collaborative workbook slots.
-const referenceId = ref => JSON.stringify([ref.name, ref.filePath || '']);
-const viewOps = new Set([
-    OpType.setActiveSheetId, OpType.setStartSheetIndex, OpType.setTabSelected,
-    OpType.setSheetTabSelected, OpType.updateZoom, OpType.updateTopLeftPosition
-]);
-
-export function enableDependencies(workbooks, connectionByKey, roomPrefix) {
-    const sourceKeys = ['book2', 'book3'];
-    const storageKey = `spread-reference-bindings:${location.origin}:${roomPrefix}`;
-    let bindings;
-    try { bindings = JSON.parse(localStorage.getItem(storageKey) || '{}'); }
-    catch { bindings = {}; }
-    let refreshing = false;
-    let frame = null;
-    let previousReferences = new Map();
-    const pendingSources = new Set();
-    const graph = createReferenceGraph(workbooks, resolveSource);
-    const target = workbooks.book1;
-
+export function enableDependencies(workbooks, suite, user, api, expandBook) {
+    let bindings = suite.bindings;
+    const keys = suite.books.map(book => book.id);
+    const names = Object.fromEntries(suite.books.map(book => [book.id, book.name]));
+    const dirty = new Set(keys);
+    let timer, refreshing = false, signatures = new Map(), lastRefs = [];
+    const graph = createReferenceGraph(workbooks, resolveSource, names, expandBook);
+    const bindingKey = ref => JSON.stringify([ref.targetId, ref.name, ref.filePath || '']);
     function resolveSource(ref) {
-        const explicit = bindings[referenceId(ref)];
-        if (explicit === '') return null;
-        if (sourceKeys.includes(explicit)) return explicit;
-        if (ref.filePath) return null;
-        return sourceKeys.find(key => `${key.replace('book', 'Book')}.xlsx`.toLowerCase() === ref.name.toLowerCase()) || null;
+        const explicit = bindings[bindingKey(ref)];
+        if (explicit !== undefined) return keys.includes(explicit) ? explicit : null;
+        const matches = suite.books.filter(book => book.name.toLowerCase() === ref.name.toLowerCase());
+        return matches.length === 1 ? matches[0].id : null;
     }
-
     function discoverReferences() {
-        if (!target) return [];
-        // After replacing sheets, 19.1.4 can retain reference records belonging
-        // to removed sheet objects (their target.sheetName is empty).
-        return target.getExternalReferences(true)
-            .map(ref => ({ ...ref, items: (ref.items || []).filter(item => target.getSheetFromName(item.target?.sheetName)) }))
-            .filter(ref => ref.items.length > 0);
+        return keys.flatMap(targetId => workbooks[targetId].getExternalReferences(true)
+            .map(ref => ({ ...ref, targetId, items: (ref.items || []).filter(item => workbooks[targetId].getSheetFromName(item.target?.sheetName)) }))
+            .filter(ref => ref.items.length));
     }
-
     function missingSheets(ref) {
-        const source = workbooks[resolveSource(ref)];
-        if (!source) return [];
-        const names = new Set();
-        for (const item of ref.items || []) {
-            for (const info of (Array.isArray(item.source) ? item.source : [item.source])) {
-                if (info && !source.getSheetFromName(info.sheetName)) names.add(info.sheetName);
+        const workbook = workbooks[resolveSource(ref)];
+        if (!workbook) return [];
+        return [...new Set(ref.items.flatMap(item => (Array.isArray(item.source) ? item.source : [item.source]))
+            .filter(Boolean).filter(source => !workbook.getSheetFromName(source.sheetName)).map(source => source.sheetName))];
+    }
+    let bindingSignature = '';
+    function render(refs, blocked) {
+        const signature = JSON.stringify([refs.map(ref => [bindingKey(ref), resolveSource(ref), missingSheets(ref), ref.items]), blocked]);
+        if (signature !== bindingSignature) {
+            bindingSignature = signature;
+            const host = document.getElementById('reference-bindings'); host.replaceChildren();
+            for (const ref of refs) {
+                const label = document.createElement('label'); label.className = 'reference-binding';
+                const text = document.createElement('span'); text.textContent = `${names[ref.targetId]} → ${ref.name}`;
+                text.title = ref.filePath || '无路径';
+                const select = document.createElement('select'); select.setAttribute('aria-label', `${names[ref.targetId]} 引用 ${ref.name} 的数据源`);
+                select.append(new Option('待关联', ''));
+                for (const book of suite.books) select.append(new Option(book.name, book.id));
+                select.value = resolveSource(ref) || '';
+                select.disabled = suite.books.find(book => book.id === ref.targetId).ownerId !== user.id;
+                const missing = missingSheets(ref);
+                label.classList.toggle('unresolved', !select.value || missing.length > 0);
+                if (missing.length) text.textContent += `（缺少工作表：${missing.join('、')}）`;
+                select.onchange = async () => {
+                    select.disabled = true;
+                    try { const updated = await api('bindings', 'PUT', { bookId: ref.targetId, name: ref.name, filePath: ref.filePath || '', sourceId: select.value }); updateBindings(updated.bindings); }
+                    catch (error) { console.error(error); document.getElementById('dependency-message').textContent = error.message; }
+                    finally { bindingSignature = ''; schedule(); }
+                };
+                label.append(text, select); host.append(label);
             }
         }
-        return [...names];
+        const unresolved = refs.filter(ref => !resolveSource(ref) || missingSheets(ref).length).length;
+        document.getElementById('reference-summary').textContent = `${keys.length} 个工作簿 · ${refs.length} 个外部链接`;
+        document.getElementById('dependency-message').textContent = blocked.length
+            ? `检测到循环依赖，暂停刷新相关工作簿：${blocked.map(key => names[key]).join('、')}`
+            : unresolved ? `${unresolved} 个链接未完整关联，相关公式可能显示缓存值或错误值` : '引用已关联 · 自动计算';
+        graph.update(refs);
     }
-
-    function renderBindings(refs) {
-        const host = document.getElementById('reference-bindings');
-        host.replaceChildren();
-        document.getElementById('reference-summary').textContent = refs.length
-            ? `发现 ${refs.length} 个外部工作簿引用`
-            : '当前工作簿没有外部引用';
-        for (const ref of refs) {
-            const label = document.createElement('label');
-            label.className = 'reference-binding';
-            const text = document.createElement('span');
-            text.textContent = ref.name;
-            text.title = `${ref.filePath || '无路径'} · ${(ref.items || []).length} 个引用项`;
-            const select = document.createElement('select');
-            select.setAttribute('aria-label', `${ref.name} ${ref.filePath || ''} 的数据源`);
-            for (const [value, name] of [['', '待关联'], ['book2', 'Book2 · 收入底稿'], ['book3', 'Book3 · 应收底稿']]) {
-                const option = document.createElement('option');
-                option.value = value;
-                option.textContent = name;
-                select.appendChild(option);
-            }
-            const sourceKey = resolveSource(ref);
-            const missing = missingSheets(ref);
-            select.value = sourceKey || '';
-            label.classList.toggle('unresolved', !sourceKey || missing.length > 0);
-            if (missing.length) {
-                text.textContent += ` · 缺少 ${missing.join('、')}（缓存值）`;
-            }
-            select.addEventListener('change', () => {
-                bindings[referenceId(ref)] = select.value;
-                try { localStorage.setItem(storageKey, JSON.stringify(bindings)); }
-                catch (error) { console.warn('引用关联仅在本次页面中生效', error); }
-                scheduleRefresh();
-            });
-            label.append(text, select);
-            host.appendChild(label);
-        }
-    }
-
-    function refreshExternalReferences(sourceKeysToUpdate = sourceKeys) {
-        if (!target || refreshing) return;
+    function refreshExternalReferences(changed = keys) {
+        if (refreshing) { changed.forEach(key => dirty.add(key)); return; }
         refreshing = true;
         try {
-            const refs = discoverReferences();
-            const nextReferences = new Map();
-            const updates = [];
+            const refs = discoverReferences(); lastRefs = refs;
+            const dependencies = new Map(keys.map(key => [key, new Set()]));
+            const downstream = new Map(keys.map(key => [key, new Set()]));
             for (const ref of refs) {
-                const id = referenceId(ref);
-                const key = resolveSource(ref);
-                const signature = JSON.stringify([key, ref.items]);
-                nextReferences.set(id, signature);
-                // A formula can move to a different range in the same external file.
-                if (key && (sourceKeysToUpdate.includes(key) || previousReferences.get(id) !== signature)) {
-                    updates.push({ ref, key });
-                }
+                const source = resolveSource(ref);
+                if (source) { dependencies.get(ref.targetId).add(source); downstream.get(source).add(ref.targetId); }
             }
-
+            const remaining = new Map(keys.map(key => [key, dependencies.get(key).size]));
+            const queue = keys.filter(key => !remaining.get(key)), order = [];
+            for (let i = 0; i < queue.length; i++) {
+                const key = queue[i]; order.push(key);
+                for (const target of downstream.get(key)) { remaining.set(target, remaining.get(target) - 1); if (!remaining.get(target)) queue.push(target); }
+            }
+            const affected = new Set(changed);
+            const nextSignatures = new Map();
+            for (const key of keys) {
+                const sig = JSON.stringify(refs.filter(ref => ref.targetId === key).map(ref => [bindingKey(ref), resolveSource(ref), ref.items]));
+                nextSignatures.set(key, sig);
+                if (signatures.get(key) !== sig) affected.add(key);
+            }
+            const spread = [...affected];
+            for (let i = 0; i < spread.length; i++) for (const target of downstream.get(spread[i]) || []) if (!affected.has(target)) { affected.add(target); spread.push(target); }
             const jsonByKey = new Map();
-            if (updates.length) {
-                target.suspendCalcService(false);
-                try {
-                    for (const { ref, key } of updates) {
-                        if (!jsonByKey.has(key)) {
-                            const source = workbooks[key];
-                            source.calculate(GC.Spread.Sheets.CalculationType.regular);
-                            jsonByKey.set(key, source.toJSON());
+            for (const key of order) {
+                if (!affected.has(key)) continue;
+                const target = workbooks[key];
+                const updates = refs.filter(ref => ref.targetId === key && resolveSource(ref) && !missingSheets(ref).length);
+                if (updates.length) {
+                    target.suspendCalcService(false);
+                    try {
+                        for (const ref of updates) {
+                            const sourceId = resolveSource(ref);
+                            if (!jsonByKey.has(sourceId)) { workbooks[sourceId].calculate(GC.Spread.Sheets.CalculationType.regular); jsonByKey.set(sourceId, workbooks[sourceId].toJSON()); }
+                            target.updateExternalReference(ref.name, jsonByKey.get(sourceId), ref.filePath, false);
                         }
-                        target.updateExternalReference(ref.name, jsonByKey.get(key), ref.filePath);
-                    }
-                } finally {
-                    target.resumeCalcService(true);
-                }
-                console.log('整本外部源刷新完成', { sources: [...jsonByKey.keys()] });
+                    } finally { target.resumeCalcService(true); }
+                } else target.calculate(GC.Spread.Sheets.CalculationType.regular);
             }
-            previousReferences = nextReferences;
-            const signature = JSON.stringify(refs.map(ref => [referenceId(ref), resolveSource(ref), missingSheets(ref), (ref.items || []).length]));
-            if (document.getElementById('reference-bindings').dataset.signature !== signature) {
-                renderBindings(refs);
-                document.getElementById('reference-bindings').dataset.signature = signature;
-            }
-            graph.update(refs);
-        } finally {
-            refreshing = false;
-        }
+            signatures = nextSignatures;
+            render(refs, keys.filter(key => !order.includes(key)));
+        } finally { refreshing = false; }
     }
-
-    function scheduleRefresh(...sourceKeysToUpdate) {
-        for (const key of sourceKeysToUpdate) pendingSources.add(key);
-        if (!target || frame !== null) return;
-        frame = requestAnimationFrame(() => {
-            frame = null;
-            const changedSources = [...pendingSources];
-            pendingSources.clear();
-            refreshExternalReferences(changedSources);
-        });
+    function schedule(key) {
+        if (key) dirty.add(key);
+        clearTimeout(timer);
+        timer = setTimeout(() => { const changed = [...dirty]; dirty.clear(); refreshExternalReferences(changed); }, 40);
     }
-
-    document.getElementById('dependencies-toolbar').hidden = !target;
-    document.getElementById('show-reference-graph').hidden = !target;
-    if (target) {
-        for (const [key, { sharedDoc }] of Object.entries(connectionByKey)) {
-            const isTarget = key === 'book1';
-            const changedSources = isTarget ? [] : [key];
-            sharedDoc.on('op', ({ ops }) => {
-                // Book1's external-cache updates are already applied by the collaboration binding.
-                if (ops.some(({ type }) => !viewOps.has(type) && (!isTarget || type !== OpType.updateExternalReference))) {
-                    scheduleRefresh(...changedSources);
-                }
-            });
-            sharedDoc.on('restore', () => scheduleRefresh(...(isTarget ? sourceKeys : changedSources)));
-        }
-        window.addEventListener('storage', event => {
-            if (event.key === storageKey) {
-                try { bindings = JSON.parse(event.newValue || '{}'); }
-                catch { bindings = {}; }
-                scheduleRefresh();
-            }
-        });
-        refreshExternalReferences();
-    }
-    return { discoverReferences, refreshExternalReferences, resolveSource };
+    function updateBindings(next) { bindings = next; keys.forEach(key => dirty.add(key)); schedule(); }
+    refreshExternalReferences();
+    return { schedule, refreshExternalReferences, discoverReferences, resolveSource, updateBindings, get references() { return lastRefs; } };
 }

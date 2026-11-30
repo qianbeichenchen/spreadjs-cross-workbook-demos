@@ -8,16 +8,19 @@
     "start": "npm run build && node server.js"
   },
   "dependencies": {
-    "@grapecity-software/js-collaboration": "19.1.4",
-    "@grapecity-software/js-collaboration-client": "19.1.4",
-    "@grapecity-software/js-collaboration-ot": "19.1.4",
-    "@grapecity-software/js-collaboration-ot-client": "19.1.4",
-    "@grapecity-software/js-collaboration-presence": "19.1.4",
-    "@grapecity-software/js-collaboration-presence-client": "19.1.4",
-    "@grapecity-software/spread-sheets": "19.1.4",
-    "@grapecity-software/spread-sheets-collaboration": "19.1.4",
-    "@grapecity-software/spread-sheets-collaboration-addon": "19.1.4",
-    "@grapecity-software/spread-sheets-collaboration-client": "19.1.4"
+    "@grapecity-software/js-collaboration": "19.2.3",
+    "@grapecity-software/js-collaboration-client": "19.2.3",
+    "@grapecity-software/js-collaboration-ot": "19.2.3",
+    "@grapecity-software/js-collaboration-ot-client": "19.2.3",
+    "@grapecity-software/js-collaboration-ot-sqlite": "19.2.3",
+    "@grapecity-software/js-collaboration-presence": "19.2.3",
+    "@grapecity-software/js-collaboration-presence-client": "19.2.3",
+    "@grapecity-software/spread-sheets": "19.2.3",
+    "@grapecity-software/spread-sheets-collaboration": "19.2.3",
+    "@grapecity-software/spread-sheets-collaboration-addon": "19.2.3",
+    "@grapecity-software/spread-sheets-collaboration-client": "19.2.3",
+    "@grapecity-software/spread-sheets-io": "19.2.3",
+    "sqlite3": "6.0.1"
   },
   "devDependencies": {
     "css-loader": "7.1.4",

@@ -3,3 +3,5 @@
 /public/app.bundle.js
 /public/app.bundle.js.map
 *.log
+/data/
+/verification.json
