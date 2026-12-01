@@ -16,6 +16,7 @@ try {
     const suiteId = new URL(page.url()).searchParams.get('suite');
     await page.waitForFunction(() => window.crossWorkbookDemo?.workbooks.book1);
     assert.equal(await page.locator('#workbooks > details').count(), 3);
+    assert.deepEqual(await page.evaluate(() => window.crossWorkbookDemo.visibleBooks.map(book => book.id).sort()), ['book1', 'book2', 'book3']);
     assert.equal(await page.locator('#workbooks > details[open]').count(), 1);
     assert.equal(await page.evaluate(() => window.crossWorkbookDemo.dependencies.discoverReferences().length), 2);
     console.log('PASS: upload three XLSX files and collapse references');
@@ -24,6 +25,8 @@ try {
     peer.on('pageerror', error => errors.push(error.message));
     await peer.goto(`http://127.0.0.1:8096/?suite=${suiteId}&user=user2`);
     await peer.waitForFunction(() => window.crossWorkbookDemo?.workbooks.book2);
+    assert.deepEqual(await peer.evaluate(() => window.crossWorkbookDemo.visibleBooks.map(book => book.id)), ['book2']);
+    assert.equal(await peer.locator('#workbooks > details').count(), 1);
     await page.getByRole('button', { name: '开始审计' }).click();
     await page.waitForFunction(() => window.crossWorkbookDemo.audit && document.querySelector('#audit-state').textContent.includes('正在记录'));
     await peer.evaluate(() => window.crossWorkbookDemo.workbooks.book2.getActiveSheet().setValue(5, 4, 236));
@@ -32,6 +35,9 @@ try {
         return [...window.crossWorkbookDemo.audit.records.values()].some(item => item.kind === 'edit' && item.bookName === 'Book2.xlsx');
     }, null, { timeout: 20000 });
     await page.waitForFunction(() => window.crossWorkbookDemo.workbooks.book1.getActiveSheet().getValue(4, 1) === 826, null, { timeout: 15000 });
+    const auditText = await page.locator('#audit-list').innerText();
+    assert.match(auditText, /E6/);
+    assert.match(auditText, /236/);
     console.log('PASS: server audit write and external-reference refresh');
 
     const allowedAuditCount = await page.evaluate(() => [...window.crossWorkbookDemo.audit.records.values()].filter(item => item.kind === 'edit').length);
@@ -43,10 +49,10 @@ try {
     console.log('PASS: a user cannot persist edits to another user\'s workbook');
 
     await page.evaluate(async () => { await fetch('/api/suites/' + window.crossWorkbookDemo.suite.id + '/audit', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Demo-Token': window.crossWorkbookDemo.user.token }, body: JSON.stringify({ active: false }) }); });
-    const audit = await page.evaluate(async () => (await (await fetch('/api/suites/' + window.crossWorkbookDemo.suite.id + '/audit?after=0')).json()).records);
+    const audit = await page.evaluate(async () => (await (await fetch('/api/suites/' + window.crossWorkbookDemo.suite.id + '/audit?after=0', { headers: { 'X-Demo-Token': window.crossWorkbookDemo.user.token } })).json()).records);
     assert.equal(audit.filter(item => item.kind === 'edit' && item.bookName === 'Book2.xlsx').length, 1);
     assert.ok(audit.find(item => item.kind === 'edit')?.operations?.length);
-    assert.ok(audit.find(item => item.kind === 'edit')?.changes?.some(change => change.after === 236));
+    assert.equal(audit.find(item => item.kind === 'edit')?.operations?.[0]?.operationName, 'setRange');
     console.log('PASS: unique audit operation includes raw OT payload');
 
     const suite = await page.evaluate(() => window.crossWorkbookDemo.suite.id);
@@ -63,8 +69,9 @@ try {
         await reopened.getByRole('button', { name: '上传一套 Excel' }).click();
         await reopened.waitForFunction(old => new URL(location.href).searchParams.get('suite') !== old, previous);
         await reopened.waitForFunction(() => window.crossWorkbookDemo?.suite);
-        const actualCount = await reopened.locator('#workbooks > details').count();
+        const actualCount = await reopened.evaluate(() => window.crossWorkbookDemo.suite.books.length);
         assert.equal(actualCount, expectedCount);
+        assert.equal(await reopened.locator('#workbooks > details').count(), 1);
         assert.equal(await reopened.locator('#role option').count(), expectedCount);
         console.log(`PASS: ${actualCount} workbooks create ${actualCount} workbooks and users`);
     }

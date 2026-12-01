@@ -35,7 +35,11 @@ async function importFiles(files) {
         const workbook = new GC.Spread.Sheets.Workbook();
         try {
             await new Promise((resolve, reject) => workbook.import(file, resolve, reject, { fileType: GC.Spread.Sheets.FileType.excel, includeFormulas: true, includeStyles: true, fullRecalc: false }));
-            books.push({ name: file.name, snapshot: workbook.collaboration.toSnapshot() });
+            books.push({
+                name: file.name,
+                snapshot: workbook.collaboration.toSnapshot(),
+                references: workbook.getExternalReferences(true).map(ref => ({ name: ref.name, filePath: ref.filePath || '' }))
+            });
         } finally { workbook.destroy(); }
     }
     await publish(books, document.getElementById('suite-name').value.trim() || `财务预算 ${new Date().toLocaleDateString('zh-CN')}`);
@@ -54,7 +58,10 @@ document.getElementById('load-sample').onclick = async () => {
         for (const name of ['Book1', 'Book2', 'Book3']) {
             const response = await fetch(`./samples/${name}.ssjson`); if (!response.ok) throw new Error('示例文件读取失败');
             const workbook = new GC.Spread.Sheets.Workbook();
-            try { workbook.fromJSON(await response.json()); books.push({ name: `${name}.xlsx`, snapshot: workbook.collaboration.toSnapshot() }); }
+            try {
+                workbook.fromJSON(await response.json());
+                books.push({ name: `${name}.xlsx`, snapshot: workbook.collaboration.toSnapshot(), references: workbook.getExternalReferences(true).map(ref => ({ name: ref.name, filePath: ref.filePath || '' })) });
+            }
             finally { workbook.destroy(); }
         }
         await publish(books, '财务预算示例');
@@ -78,8 +85,10 @@ async function start() {
     document.getElementById('show-reference-graph').disabled = false;
     document.getElementById('empty-state').hidden = true;
     const link = document.getElementById('open-user'); link.href = `?suite=${suite.id}&user=${user.id}`; link.hidden = false;
+    const visibleBooks = suite.books.filter(book => user.allowedBookIds.includes(book.id));
+    const visibleSuite = { ...suite, books: visibleBooks };
     const main = document.getElementById('workbooks');
-    for (const book of suite.books) {
+    for (const book of visibleBooks) {
         const panel = document.createElement('details'); panel.id = `${book.id}-panel`; panel.className = 'workbook-panel'; panel.open = book.ownerId === user.id;
         const summary = document.createElement('summary');
         const title = document.createElement('strong'); title.textContent = book.name;
@@ -89,20 +98,24 @@ async function start() {
         summary.append(title, caption, presence); panel.append(summary, host); main.append(panel);
         workbooks[book.id] = new GC.Spread.Sheets.Workbook(host);
         panel.addEventListener('toggle', () => { if (panel.open) workbooks[book.id].refresh(); });
-        summary.addEventListener('click', () => audit?.browse(book.id, panel.open ? '折叠工作簿' : '展开工作簿'));
     }
-    for (const book of suite.books) {
+    for (const book of visibleBooks) {
         connectionByKey[book.id] = await connectWorkbook(workbooks[book.id], book, user, key => dependencies?.schedule(key), error => { console.error(error); status.textContent = `同步异常：${error.message || error}`; });
     }
     dependencies = enableDependencies(workbooks, suite, user, api, expandBook);
-    audit = enableAudit(suite, user, api, workbooks, connectionByKey, expandBook);
-    const events = new EventSource(`/api/suites/${suite.id}/events`);
-    events.addEventListener('suite', event => { const updated = JSON.parse(event.data); suite = updated; dependencies.updateBindings(updated.bindings); audit.updateState(updated.audit); });
-    events.addEventListener('audit', event => audit.receive(JSON.parse(event.data)));
-    events.onopen = () => { status.textContent = `已连接 · ${suite.books.length} 本 · ${user.name}`; audit.load().catch(console.error); };
+    audit = enableAudit(visibleSuite, user, api, workbooks, connectionByKey);
+    const events = new EventSource(`/api/suites/${suite.id}/events?token=${encodeURIComponent(user.token)}`);
+    events.addEventListener('suite', event => {
+        const updated = JSON.parse(event.data);
+        const access = updated.users.find(item => item.id === user.id)?.allowedBookIds || [];
+        if (access.slice().sort().join('|') !== user.allowedBookIds.slice().sort().join('|')) { location.reload(); return; }
+        suite = updated; visibleSuite.bindings = updated.bindings; dependencies.updateBindings(updated.bindings); audit.updateState(updated.audit);
+    });
+    events.addEventListener('audit', () => audit.load().catch(console.error));
+    events.onopen = () => { status.textContent = `已连接 · 可访问 ${visibleBooks.length}/${suite.books.length} 本 · ${user.name}`; audit.load().catch(console.error); };
     events.onerror = () => { status.textContent = '连接中断，正在重连'; };
-    window.addEventListener('resize', () => suite.books.forEach(book => { if (document.getElementById(`${book.id}-panel`).open) workbooks[book.id].refresh(); }));
-    status.textContent = `已连接 · ${suite.books.length} 本 · ${user.name}`;
-    window.crossWorkbookDemo = { workbooks, connectionByKey, dependencies, audit, suite, user, importFiles, api, expandBook };
+    window.addEventListener('resize', () => visibleBooks.forEach(book => { if (document.getElementById(`${book.id}-panel`).open) workbooks[book.id].refresh(); }));
+    status.textContent = `已连接 · 可访问 ${visibleBooks.length}/${suite.books.length} 本 · ${user.name}`;
+    window.crossWorkbookDemo = { workbooks, connectionByKey, dependencies, audit, suite, user, visibleBooks, importFiles, api, expandBook };
 }
 start().catch(error => { console.error(error); status.textContent = error.message; });

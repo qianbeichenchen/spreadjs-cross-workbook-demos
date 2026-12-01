@@ -49,7 +49,38 @@ const saveSuite = suite => run('INSERT INTO suites(id,data) VALUES(?,?) ON CONFL
 const publish = (suiteId, event, data) => {
     for (const res of streams.get(suiteId) || []) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 };
-function publicSuite(suite) { return { ...suite, users: suite.users.map(({ token, ...user }) => user) }; }
+const normalizedFileName = value => {
+    const text = String(value || '').split(String.fromCharCode(92)).join('/');
+    const bracket = text.match(/\[([^\]]+\.xlsx)\]/i)?.[1];
+    return (bracket || text.split('/').at(-1) || '').replace(/^\[|\]$/g, '').toLowerCase();
+};
+function resolveReferenceBook(suite, targetBook, reference) {
+    const bindingKey = JSON.stringify([targetBook.id, reference.name, reference.filePath || '']);
+    const explicit = suite.bindings?.[bindingKey];
+    if (explicit === '') return null;
+    if (explicit && suite.books.some(book => book.id === explicit)) return explicit;
+    const aliases = new Set([normalizedFileName(reference.name), normalizedFileName(reference.filePath)].filter(Boolean));
+    const matches = suite.books.filter(book => book.id !== targetBook.id && aliases.has(normalizedFileName(book.name)));
+    return matches.length === 1 ? matches[0].id : null;
+}
+function allowedBooks(suite, user) {
+    const available = new Set(), queue = [user.bookId];
+    while (queue.length) {
+        const id = queue.shift();
+        if (!id || available.has(id)) continue;
+        const book = suite.books.find(item => item.id === id);
+        if (!book) continue;
+        available.add(id);
+        for (const reference of book.references || []) {
+            const source = resolveReferenceBook(suite, book, reference);
+            if (source && !available.has(source)) queue.push(source);
+        }
+    }
+    return [...available];
+}
+function publicSuite(suite) {
+    return { ...suite, users: suite.users.map(({ token, ...user }) => ({ ...user, allowedBookIds: allowedBooks(suite, user) })) };
+}
 function findDocument(id) {
     for (const suite of suites.values()) {
         const book = suite.books.find(book => book.docId === id);
@@ -60,19 +91,8 @@ function findDocument(id) {
 function actor(suite, token) { return suite.users.find(user => user.token === token); }
 async function appendAudit(suite, entry, key = crypto.randomUUID()) {
     const result = await run('INSERT OR IGNORE INTO audit(suite_id,event_key,data) VALUES(?,?,?)', [suite.id, key, JSON.stringify(entry)]);
-    if (result.changes) publish(suite.id, 'audit', { ...entry, seq: result.lastID });
+    if (result.changes) publish(suite.id, 'audit', { seq: result.lastID });
 }
-function diff(before, after, route = [], result = { changes: [], total: 0 }) {
-    if (Object.is(before, after)) return result;
-    if (before && after && typeof before === 'object' && typeof after === 'object') {
-        for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) diff(before[key], after[key], [...route, key], result);
-    } else {
-        result.total++;
-        if (result.changes.length < 1000) result.changes.push({ path: route, before: before ?? null, after: after ?? null });
-    }
-    return result;
-}
-
 documents.use('submit', async (context, next) => {
     if (!context.connection) return next(); // Server creates imported documents.
     const found = findDocument(context.request.id);
@@ -95,17 +115,13 @@ documents.use('afterWrite', async (context, next) => {
     const { request, connection } = context;
     const found = findDocument(request.id);
     if (found && request.auditRun && request.op.op) {
-        const before = await documents.fetchHistorySnapshot(request.id, request.op.v);
-        const after = await documents.fetchHistorySnapshot(request.id, request.op.v + 1);
-        const state = snapshot => snapshot.data ?? type.composeFragments?.(snapshot.fragments || {}) ?? snapshot.fragments;
-        const changes = diff(state(before), state(after));
         const user = connection?.tags.get('user');
+        const nativeTimestamp = Number(request.op.m?.ts);
         await appendAudit(found.suite, {
-            kind: 'edit', sessionId: request.auditRun, time: request.auditTime,
+            kind: 'edit', sessionId: request.auditRun,
+            time: new Date(nativeTimestamp || Date.parse(request.auditTime) || Date.now()).toISOString(),
             userId: user?.id, userName: user?.name, bookId: found.book.id, bookName: found.book.name,
-            version: request.op.v + 1, previousVersion: request.op.v,
-            operations: request.op.op.ops.map(op => ({ ...op, operationName: OpType[op.type] || `操作 ${op.type}` })),
-            changes: changes.changes, changeCount: changes.total
+            docId: request.id, version: request.op.v + 1, previousVersion: request.op.v
         }, `${request.id}:${request.op.v}`);
     }
     await next();
@@ -130,7 +146,7 @@ const httpServer = http.createServer(async (req, res) => {
             input.books.forEach((item, index) => {
                 if (typeof item.name !== 'string' || !item.snapshot) throw new Error('工作簿导入数据不完整');
                 const id = `book${index + 1}`, ownerId = `user${index + 1}`;
-                suite.books.push({ id, name: item.name, ownerId, docId: `${suite.id}:${id}` });
+                suite.books.push({ id, name: item.name, ownerId, docId: `${suite.id}:${id}`, references: Array.isArray(item.references) ? item.references : [] });
                 suite.users.push({ id: ownerId, name: `用户 ${index + 1}`, bookId: id, token: crypto.randomBytes(24).toString('hex'), color: `hsl(${(index * 137.508) % 360} 58% 44%)` });
             });
             // Publish the suite only after every imported document has been stored.
@@ -148,9 +164,11 @@ const httpServer = http.createServer(async (req, res) => {
                 const input = await body(req);
                 const user = suite.users.find(user => user.id === input.userId);
                 if (!user) throw new Error('用户不存在');
-                return json(res, 200, user); // Explicitly a local role-switching demonstration, not a login system.
+                return json(res, 200, { ...user, allowedBookIds: allowedBooks(suite, user) }); // Explicitly a local role-switching demonstration, not a login system.
             }
             if (action === 'events' && req.method === 'GET') {
+                const streamUser = actor(suite, url.searchParams.get('token'));
+                if (!streamUser) return json(res, 403, { error: '用户会话无效' });
                 res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
                 res.write(': connected\n\n');
                 if (!streams.has(suite.id)) streams.set(suite.id, new Set());
@@ -160,9 +178,23 @@ const httpServer = http.createServer(async (req, res) => {
                 return;
             }
             if (action === 'audit' && req.method === 'GET') {
+                const auditUser = actor(suite, req.headers['x-demo-token']);
+                if (!auditUser) return json(res, 403, { error: '用户会话无效' });
+                const accessible = new Set(allowedBooks(suite, auditUser));
                 const cursor = Math.max(0, Number(url.searchParams.get('after')) || 0);
                 const rows = await all('SELECT seq,data FROM audit WHERE suite_id=? AND seq>? ORDER BY seq LIMIT 200', [suite.id, cursor]);
-                return json(res, 200, { audit: suite.audit, records: rows.map(row => ({ ...JSON.parse(row.data), seq: row.seq })), hasMore: rows.length === 200 });
+                const records = [];
+                for (const row of rows) {
+                    const entry = JSON.parse(row.data);
+                    if (entry.kind !== 'edit' || !accessible.has(entry.bookId)) continue;
+                    const docId = suite.books.find(book => book.id === entry.bookId)?.docId;
+                    const nativeOps = await documents.getOps(docId, entry.previousVersion, entry.version);
+                    const nativeOp = nativeOps.find(op => op.v === entry.previousVersion);
+                    entry.operations = (nativeOp?.op?.ops || []).map(op => ({ ...op, operationName: OpType[op.type] || `操作 ${op.type}` }));
+                    entry.seq = row.seq;
+                    records.push(entry);
+                }
+                return json(res, 200, { audit: suite.audit, records, nextCursor: rows.at(-1)?.seq || cursor, hasMore: rows.length === 200 });
             }
             const user = actor(suite, req.headers['x-demo-token']);
             if (!user) return json(res, 403, { error: '用户会话无效，请刷新页面' });
@@ -174,7 +206,6 @@ const httpServer = http.createServer(async (req, res) => {
                 const key = JSON.stringify([book.id, String(input.name), String(input.filePath || '')]);
                 suite.bindings[key] = input.sourceId || '';
                 await saveSuite(suite); publish(suite.id, 'suite', publicSuite(suite));
-                if (suite.audit?.active) await appendAudit(suite, { kind: 'binding', sessionId: suite.audit.id, time: now(), userId: user.id, userName: user.name, bookId: book.id, bookName: book.name, name: input.name, filePath: input.filePath, sourceId: input.sourceId });
                 return json(res, 200, publicSuite(suite));
             }
             if (action === 'audit' && req.method === 'POST') {
@@ -182,20 +213,11 @@ const httpServer = http.createServer(async (req, res) => {
                     const versions = {};
                     for (const book of suite.books) versions[book.id] = (await documents.fetch(book.docId)).v;
                     suite.audit = { id: crypto.randomUUID(), active: true, startedAt: now(), startedBy: user.id, versions };
-                    await appendAudit(suite, { kind: 'start', sessionId: suite.audit.id, time: now(), userId: user.id, userName: user.name, versions });
                 } else if (input.active === false && suite.audit?.active) {
                     suite.audit.active = false; suite.audit.stoppedAt = now();
-                    await appendAudit(suite, { kind: 'stop', sessionId: suite.audit.id, time: now(), userId: user.id, userName: user.name });
                 }
                 await saveSuite(suite); publish(suite.id, 'suite', publicSuite(suite));
                 return json(res, 200, suite.audit);
-            }
-            if (action === 'browse' && req.method === 'POST') {
-                if (suite.audit?.active && input.sessionId === suite.audit.id && suite.books.some(book => book.id === input.bookId)) {
-                    const book = suite.books.find(book => book.id === input.bookId);
-                    await appendAudit(suite, { kind: 'browse', sessionId: suite.audit.id, time: now(), userId: user.id, userName: user.name, bookId: book.id, bookName: book.name, action: String(input.action).slice(0, 80), detail: input.detail }, `${suite.id}:${user.id}:${String(input.eventId)}`);
-                }
-                return json(res, 200, { ok: true });
             }
             return json(res, 404, { error: '接口不存在' });
         }
@@ -211,6 +233,7 @@ server.use('connect', async (context, next) => {
     const found = findDocument(context.roomId);
     const user = found && actor(found.suite, context.connection.auth?.token);
     if (!user) return next('套表或用户会话无效');
+    if (!allowedBooks(found.suite, user).includes(found.book.id)) return next('当前用户无权查看该工作簿');
     context.connection.tags.set('user', user);
     await next();
 });

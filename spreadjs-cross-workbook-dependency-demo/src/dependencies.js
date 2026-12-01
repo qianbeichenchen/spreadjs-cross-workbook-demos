@@ -4,18 +4,24 @@ import '../public/dependencies.css';
 
 export function enableDependencies(workbooks, suite, user, api, expandBook) {
     let bindings = suite.bindings;
-    const keys = suite.books.map(book => book.id);
+    const keys = Object.keys(workbooks);
     const names = Object.fromEntries(suite.books.map(book => [book.id, book.name]));
     const dirty = new Set(keys);
     let timer, refreshing = false, signatures = new Map(), lastRefs = [];
     const graph = createReferenceGraph(workbooks, resolveSource, names, expandBook);
     const bindingKey = ref => JSON.stringify([ref.targetId, ref.name, ref.filePath || '']);
-    function resolveSource(ref) {
+    function resolveBook(ref) {
         const explicit = bindings[bindingKey(ref)];
-        if (explicit !== undefined) return keys.includes(explicit) ? explicit : null;
-        const matches = suite.books.filter(book => book.name.toLowerCase() === ref.name.toLowerCase());
+        if (explicit !== undefined) return suite.books.some(book => book.id === explicit) ? explicit : null;
+        const fileName = value => {
+            const text = String(value || '').replaceAll('\\', '/');
+            return (text.match(/\[([^\]]+\.xlsx)\]/i)?.[1] || text.split('/').at(-1) || '').replace(/^\[|\]$/g, '').toLowerCase();
+        };
+        const aliases = new Set([fileName(ref.name), fileName(ref.filePath)].filter(Boolean));
+        const matches = suite.books.filter(book => book.id !== ref.targetId && aliases.has(fileName(book.name)));
         return matches.length === 1 ? matches[0].id : null;
     }
+    function resolveSource(ref) { const id = resolveBook(ref); return keys.includes(id) ? id : null; }
     function discoverReferences() {
         return keys.flatMap(targetId => workbooks[targetId].getExternalReferences(true)
             .map(ref => ({ ...ref, targetId, items: (ref.items || []).filter(item => workbooks[targetId].getSheetFromName(item.target?.sheetName)) }))
@@ -40,14 +46,19 @@ export function enableDependencies(workbooks, suite, user, api, expandBook) {
                 const select = document.createElement('select'); select.setAttribute('aria-label', `${names[ref.targetId]} 引用 ${ref.name} 的数据源`);
                 select.append(new Option('待关联', ''));
                 for (const book of suite.books) select.append(new Option(book.name, book.id));
-                select.value = resolveSource(ref) || '';
+                select.value = resolveBook(ref) || '';
                 select.disabled = suite.books.find(book => book.id === ref.targetId).ownerId !== user.id;
                 const missing = missingSheets(ref);
                 label.classList.toggle('unresolved', !select.value || missing.length > 0);
                 if (missing.length) text.textContent += `（缺少工作表：${missing.join('、')}）`;
                 select.onchange = async () => {
                     select.disabled = true;
-                    try { const updated = await api('bindings', 'PUT', { bookId: ref.targetId, name: ref.name, filePath: ref.filePath || '', sourceId: select.value }); updateBindings(updated.bindings); }
+                    try {
+                        const updated = await api('bindings', 'PUT', { bookId: ref.targetId, name: ref.name, filePath: ref.filePath || '', sourceId: select.value });
+                        const access = updated.users.find(item => item.id === user.id)?.allowedBookIds || [];
+                        if (access.slice().sort().join('|') !== user.allowedBookIds.slice().sort().join('|')) { location.reload(); return; }
+                        updateBindings(updated.bindings);
+                    }
                     catch (error) { console.error(error); document.getElementById('dependency-message').textContent = error.message; }
                     finally { bindingSignature = ''; schedule(); }
                 };

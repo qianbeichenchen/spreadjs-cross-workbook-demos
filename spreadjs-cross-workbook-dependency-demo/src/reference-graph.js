@@ -1,187 +1,202 @@
 const SVG_NS = 'http://www.w3.org/2000/svg';
-function svgElement(name, attributes = {}, text) {
+const svg = (name, attributes = {}, text) => {
     const element = document.createElementNS(SVG_NS, name);
     for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, value);
     if (text !== undefined) element.textContent = text;
     return element;
-}
+};
 function columnName(index) {
     let name = '';
-    for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) name = String.fromCharCode(65 + (n - 1) % 26) + name;
+    for (let value = index + 1; value > 0; value = Math.floor((value - 1) / 26)) name = String.fromCharCode(65 + (value - 1) % 26) + name;
     return name;
 }
 function address(info) {
-    if (info.row === -1) return `${columnName(info.col)}:${columnName(info.col + (info.colCount || 1) - 1)}`;
-    if (info.col === -1) return `${info.row + 1}:${info.row + (info.rowCount || 1)}`;
-    const start = `${columnName(info.col)}${info.row + 1}`;
-    return (info.rowCount || 1) === 1 && (info.colCount || 1) === 1 ? start
-        : `${start}:${columnName(info.col + (info.colCount || 1) - 1)}${info.row + (info.rowCount || 1)}`;
+    if (!info) return '未知区域';
+    const rows = Math.max(1, info.rowCount || 1), cols = Math.max(1, info.colCount || 1);
+    if (info.row < 0) return `${columnName(info.col)}:${columnName(info.col + cols - 1)}`;
+    if (info.col < 0) return `${info.row + 1}:${info.row + rows}`;
+    const first = `${columnName(info.col)}${info.row + 1}`;
+    return rows === 1 && cols === 1 ? first : `${first}:${columnName(info.col + cols - 1)}${info.row + rows}`;
 }
-const clip = (text, length) => text.length > length ? text.slice(0, length - 1) + '…' : text;
+const clip = (value, max = 36) => value.length > max ? `${value.slice(0, max - 1)}…` : value;
 
 export function createReferenceGraph(workbooks, resolveSource, bookNames, expandBook) {
     const dialog = document.getElementById('reference-dialog');
     const canvas = document.getElementById('reference-canvas');
     const filter = document.getElementById('graph-filter');
-    let references = [];
-    let selectedId = null;
-    let zoom = 1;
+    const modeButton = document.getElementById('graph-mode');
+    const moreButton = document.getElementById('graph-more');
+    let references = [], view = 'overview', page = 0, zoom = 1, selected = null;
+    const keys = Object.keys(workbooks);
+    const bookFromName = id => bookNames[id] || id;
+
+    function detailsFor() {
+        const host = document.getElementById('graph-details'); host.replaceChildren();
+        if (!selected) { host.textContent = '点击依赖线或引用节点，查看公式与取数单元格。'; return; }
+        const { bookId, info, targetId, target } = selected;
+        const sourceBook = workbooks[bookId];
+        const targetBook = workbooks[targetId];
+        const sourceSheet = sourceBook?.getSheetFromName(info?.sheetName);
+        const targetSheet = target && targetBook?.getSheetFromName(target.sheetName);
+        const title = document.createElement('strong');
+        title.textContent = `${bookFromName(bookId) || '来源未关联'} · ${info?.sheetName || ''}!${address(info)}`;
+        const formula = document.createElement('code');
+        formula.textContent = targetSheet ? targetSheet.getFormula(target.row, target.col) || '外部区域引用' : '公式引用目标';
+        const value = document.createElement('span');
+        if (targetSheet) value.textContent = `当前值：${String(targetSheet.getValue(target.row, target.col) ?? '')}`;
+        const button = document.createElement('button');
+        button.textContent = '定位到源工作表';
+        button.disabled = !sourceSheet;
+        button.onclick = () => {
+            expandBook(bookId);
+            sourceBook.setActiveSheet(info.sheetName);
+            const sheet = sourceBook.getActiveSheet();
+            sheet.setSelection(Math.max(0, info.row), Math.max(0, info.col), Math.max(1, info.rowCount || 1), Math.max(1, info.colCount || 1));
+            sheet.showCell(Math.max(0, info.row), Math.max(0, info.col), 0, 0);
+            dialog.close(); sourceBook.focus();
+        };
+        host.append(title, formula, value, button);
+    }
+
+    function drawOverview(refs) {
+        const pairs = new Map();
+        const dependencies = new Map(keys.map(key => [key, new Set()]));
+        for (const ref of refs) {
+            const sourceId = resolveSource(ref);
+            const pairKey = `${sourceId || `missing:${ref.name}`}|${ref.targetId}`;
+            const pair = pairs.get(pairKey) || { sourceId, sourceName: ref.name, targetId: ref.targetId, count: 0 };
+            pair.count += (ref.items || []).length; pairs.set(pairKey, pair);
+            if (sourceId && dependencies.has(ref.targetId)) dependencies.get(ref.targetId).add(sourceId);
+        }
+        const depth = new Map(keys.map(key => [key, 0]));
+        // Assign layers in dependency order; cyclic nodes stay in the final layer.
+        const pending = new Set(keys);
+        for (let pass = 0; pass < keys.length && pending.size; pass++) {
+            for (const target of pending) if ([...dependencies.get(target)].every(source => !pending.has(source))) {
+                depth.set(target, Math.max(0, ...[...dependencies.get(target)].map(source => depth.get(source) + 1)));
+                pending.delete(target);
+            }
+        }
+        const cycleLayer = Math.max(0, ...depth.values()) + 1;
+        for (const key of pending) depth.set(key, cycleLayer);
+        const layers = new Map();
+        for (const key of keys) { const layer = depth.get(key) || 0; if (!layers.has(layer)) layers.set(layer, []); layers.get(layer).push(key); }
+        const maxLayer = Math.max(0, ...layers.keys());
+        const width = Math.max(820, (maxLayer + 1) * 330 + 90);
+        const height = Math.max(400, ...[...layers.values()].map(items => items.length * 120 + 90));
+        const positions = new Map();
+        for (const [layer, items] of layers) items.forEach((key, index) => positions.set(key, { x: 35 + layer * 330, y: 55 + index * 120 }));
+        canvas.setAttribute('viewBox', `0 0 ${width} ${height}`);
+        canvas.style.width = `${width * zoom}px`; canvas.style.height = `${height * zoom}px`; canvas.replaceChildren();
+        const defs = svg('defs');
+        const marker = svg('marker', { id: 'overview-arrow', viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 5, markerHeight: 5, orient: 'auto' });
+        marker.append(svg('path', { d: 'M0 0 L10 5 L0 10 z', fill: '#9b8bef' })); defs.append(marker); canvas.append(defs);
+        for (const pair of pairs.values()) {
+            const from = positions.get(pair.sourceId), to = positions.get(pair.targetId);
+            if (!to) continue;
+            const start = from ? { x: from.x + 260, y: from.y + 40 } : { x: 15, y: to.y + 40 };
+            const end = { x: to.x, y: to.y + 40 };
+            const path = svg('path', { d: `M${start.x},${start.y} C${start.x + 45},${start.y} ${end.x - 45},${end.y} ${end.x - 4},${end.y}`, class: 'graph-edge external-edge', 'marker-end': 'url(#overview-arrow)' });
+            path.addEventListener('click', () => { filter.value = pair.targetId; view = 'details'; page = 0; draw(); });
+            canvas.append(path);
+            canvas.append(svg('text', { x: (start.x + end.x) / 2 - 28, y: (start.y + end.y) / 2 - 8, class: 'graph-link-count' }, `${pair.count} 个引用`));
+        }
+        for (const key of keys) {
+            const point = positions.get(key); if (!point) continue;
+            const incoming = [...pairs.values()].filter(pair => pair.targetId === key).reduce((sum, pair) => sum + pair.count, 0);
+            const group = svg('g', { transform: `translate(${point.x},${point.y})`, class: 'graph-node layer-2', role: 'button', tabindex: 0, 'aria-label': bookFromName(key) });
+            group.append(svg('rect', { width: 260, height: 82, rx: 12 }), svg('circle', { cx: 18, cy: 20, r: 4, class: 'node-dot' }));
+            group.append(svg('text', { x: 30, y: 24, class: 'node-book' }, clip(bookFromName(key), 30)));
+            group.append(svg('title', {}, bookFromName(key)));
+            group.append(svg('text', { x: 16, y: 51, class: 'node-address' }, incoming ? `${incoming} 个外部公式引用` : '基础工作簿'));
+            group.addEventListener('click', () => { filter.value = key; view = 'details'; page = 0; draw(); });
+            group.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); group.click(); } });
+            canvas.append(group);
+        }
+        const total = [...pairs.values()].reduce((sum, pair) => sum + pair.count, 0);
+        document.getElementById('graph-count').textContent = `${keys.length} 本工作簿 · ${pairs.size} 条工作簿依赖 · ${total} 个单元格引用`;
+        document.getElementById('graph-empty').hidden = pairs.size > 0;
+        moreButton.hidden = true;
+        document.getElementById('graph-prev').hidden = true;
+        document.getElementById('graph-zoom').textContent = `${Math.round(zoom * 100)}%`;
+        detailsFor();
+    }
+
+    function drawDetails(refs) {
+        const selectedTarget = filter.value;
+        const detailRefs = refs.filter(ref => !selectedTarget || ref.targetId === selectedTarget);
+        const rows = [];
+        for (const ref of detailRefs) for (const item of ref.items || []) {
+            const sources = Array.isArray(item.source) ? item.source : [item.source];
+            rows.push({ ref, item, sources: sources.filter(Boolean) });
+        }
+        const pageSize = 12;
+        page = Math.min(page, Math.max(0, Math.ceil(rows.length / pageSize) - 1));
+        const startIndex = page * pageSize, pageRows = rows.slice(startIndex, startIndex + pageSize);
+        const width = 1160, height = Math.max(360, pageRows.length * 106 + 90);
+        canvas.setAttribute('viewBox', `0 0 ${width} ${height}`); canvas.style.width = `${width * zoom}px`; canvas.style.height = `${height * zoom}px`; canvas.replaceChildren();
+        const defs = svg('defs');
+        const marker = svg('marker', { id: 'detail-arrow', viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 5, markerHeight: 5, orient: 'auto' });
+        marker.append(svg('path', { d: 'M0 0 L10 5 L0 10 z', fill: '#9b8bef' })); defs.append(marker); canvas.append(defs);
+        ['来源工作簿 / 区域', '目标工作簿 / 单元格公式'].forEach((label, index) => canvas.append(svg('text', { x: 45 + index * 590, y: 27, class: 'graph-column-title' }, label)));
+        pageRows.forEach(({ ref, item, sources }, index) => {
+            const y = 48 + index * 106;
+            const sourceId = resolveSource(ref);
+            const sourceText = sources.map(info => `${info.sheetName}!${address(info)}`).join('；') || '来源区域不可用';
+            const source = svg('g', { transform: `translate(35,${y})`, class: `graph-node layer-1 ${sourceId ? '' : 'missing'}`, role: 'button', tabindex: 0 });
+            source.append(svg('rect', { width: 470, height: 76, rx: 10 }), svg('circle', { cx: 16, cy: 18, r: 4, class: 'node-dot' }));
+            source.append(svg('text', { x: 29, y: 22, class: 'node-book' }, clip(bookFromName(sourceId || ref.name), 54)));
+            source.append(svg('text', { x: 14, y: 48, class: 'node-address' }, clip(sourceText, 52)));
+            const targetSheet = workbooks[ref.targetId]?.getSheetFromName(item.target?.sheetName);
+            const targetFormula = item.target && targetSheet ? targetSheet.getFormula(item.target.row, item.target.col) : '';
+            const targetValue = item.target && targetSheet ? targetSheet.getValue(item.target.row, item.target.col) : null;
+            const destination = svg('g', { transform: `translate(655,${y})`, class: 'graph-node layer-2', role: 'button', tabindex: 0 });
+            destination.append(svg('rect', { width: 470, height: 76, rx: 10 }), svg('circle', { cx: 16, cy: 18, r: 4, class: 'node-dot' }));
+            destination.append(svg('text', { x: 29, y: 22, class: 'node-book' }, clip(bookFromName(ref.targetId), 54)));
+            destination.append(svg('text', { x: 14, y: 46, class: 'node-address' }, `${item.target?.sheetName || ''}!${item.target ? address(item.target) : ''}`));
+            destination.append(svg('text', { x: 14, y: 65, class: 'node-formula' }, clip(targetFormula || (targetValue == null ? '目标引用' : `当前值：${targetValue}`), 62)));
+            const path = svg('path', { d: `M510,${y + 38} C555,${y + 38} 600,${y + 38} 650,${y + 38}`, class: 'graph-edge external-edge', 'marker-end': 'url(#detail-arrow)' }); canvas.append(path, source, destination);
+            const selectNode = () => { selected = { bookId: sourceId, info: sources[0], targetId: ref.targetId, target: item.target }; detailsFor(); };
+            source.addEventListener('click', selectNode); destination.addEventListener('click', selectNode);
+            for (const node of [source, destination]) node.addEventListener('keydown', event => {
+                if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectNode(); }
+            });
+        });
+        const totalPages = Math.max(1, Math.ceil(rows.length / pageSize));
+        document.getElementById('graph-count').textContent = `${rows.length} 个引用项 · 第 ${page + 1}/${totalPages} 页`;
+        document.getElementById('graph-empty').hidden = rows.length > 0;
+        document.getElementById('graph-prev').hidden = page === 0 || rows.length <= pageSize;
+        moreButton.hidden = startIndex + pageSize >= rows.length;
+        moreButton.textContent = `下一页 · ${Math.min(startIndex + pageSize + 1, rows.length)}–${Math.min(startIndex + pageSize * 2, rows.length)}`;
+        document.getElementById('graph-zoom').textContent = `${Math.round(zoom * 100)}%`;
+        detailsFor();
+    }
 
     function draw() {
-        const nodes = new Map();
-        const edges = [];
-        const addNode = (key, info, layer, bookName, missing = false, filePath = '') => {
-            const id = JSON.stringify([key || bookName, filePath, info.sheetName, info.row, info.col, info.rowCount || 1, info.colCount || 1, layer]);
-            if (!nodes.has(id)) {
-                const sheet = workbooks[key]?.getSheetFromName(info.sheetName);
-                const isCell = info.row >= 0 && info.col >= 0 && (info.rowCount || 1) === 1 && (info.colCount || 1) === 1;
-                const formula = isCell && sheet ? sheet.getFormula(info.row, info.col) : '';
-                const value = isCell && sheet ? sheet.getValue(info.row, info.col) : null;
-                nodes.set(id, { id, key, info, layer, bookName, filePath, missing: missing || !sheet, formula, value });
-            }
-            return nodes.get(id);
-        };
-        let totalEdges = 0;
-        for (const ref of references) {
-            const key = resolveSource(ref);
-            if (filter.value && filter.value !== ref.name + '|' + (ref.filePath || '')) continue;
-            for (const item of ref.items || []) {
-                if (!item.target) continue;
-                const destination = addNode(ref.targetId, item.target, 2, bookNames[ref.targetId]);
-                const sources = Array.isArray(item.source) ? item.source : [item.source];
-                for (const info of sources.filter(Boolean)) {
-                    totalEdges++;
-                    if (edges.length >= 120) continue;
-                    const source = addNode(key, info, 1, ref.name, !key, ref.filePath || '');
-                    edges.push({ from: source.id, to: destination.id, external: true });
-                    // Expand one local precedent level. Ranges stay as ranges,
-                    // including whole-row/column references; no cell explosion.
-                    if (source.formula && !source.missing) {
-                        const sheet = workbooks[key].getSheetFromName(info.sheetName);
-                        for (const precedent of sheet.getPrecedents(info.row, info.col).slice(0, 8)) {
-                            if (!workbooks[key].getSheetFromName(precedent.sheetName)) continue;
-                            const input = addNode(key, precedent, 0, ref.name);
-                            if (!edges.some(edge => edge.from === input.id && edge.to === source.id)) {
-                                edges.push({ from: input.id, to: source.id, external: false });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        const layers = [0, 1, 2].map(layer => [...nodes.values()].filter(node => node.layer === layer));
-        if (selectedId && nodes.has(selectedId)) showDetails(nodes.get(selectedId));
-        else if (selectedId) {
-            selectedId = null;
-            document.getElementById('graph-details').textContent = '引用已变化，请重新选择节点。';
-        }
-        const height = Math.max(440, ...layers.map(layer => layer.length * 112 + 110));
-        canvas.setAttribute('viewBox', `0 0 1100 ${height}`);
-        canvas.style.width = `${1100 * zoom}px`;
-        canvas.style.height = `${height * zoom}px`;
-        canvas.replaceChildren();
-        const defs = svgElement('defs');
-        const marker = svgElement('marker', { id: 'arrow', viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 5, markerHeight: 5, orient: 'auto-start-reverse' });
-        marker.appendChild(svgElement('path', { d: 'M 0 0 L 10 5 L 0 10 z', fill: '#8d82ea' }));
-        defs.appendChild(marker);
-        canvas.appendChild(defs);
-        ['01  源表输入', '02  外部源区域', '03  引用公式'].forEach((name, layer) => {
-            canvas.appendChild(svgElement('text', { x: 35 + layer * 370, y: 34, class: 'graph-column-title' }, name));
-        });
-        for (const layer of layers) {
-            layer.forEach((node, index) => {
-                node.x = 25 + node.layer * 370;
-                node.y = 70 + index * 112;
-            });
-        }
-        const activeNodes = new Set(selectedId ? [selectedId] : []);
-        if (selectedId) {
-            // Highlight every connected segment of the selected reference chain.
-            for (let pass = 0; pass < 3; pass++) {
-                for (const edge of edges) if (activeNodes.has(edge.from) || activeNodes.has(edge.to)) {
-                    activeNodes.add(edge.from); activeNodes.add(edge.to);
-                }
-            }
-        }
-        for (const edge of edges) {
-            const from = nodes.get(edge.from), to = nodes.get(edge.to);
-            const startX = from.x + 300, startY = from.y + 40, endX = to.x, endY = to.y + 40;
-            const path = svgElement('path', {
-                d: `M${startX},${startY} C${startX + 38},${startY} ${endX - 38},${endY} ${endX - 4},${endY}`,
-                class: `graph-edge ${edge.external ? 'external-edge' : ''} ${selectedId && !activeNodes.has(edge.from) ? 'dimmed' : ''}`,
-                'marker-end': 'url(#arrow)'
-            });
-            canvas.appendChild(path);
-        }
-        for (const node of nodes.values()) {
-            const group = svgElement('g', {
-                transform: `translate(${node.x},${node.y})`,
-                class: `graph-node layer-${node.layer} ${node.missing ? 'missing' : ''} ${selectedId && !activeNodes.has(node.id) ? 'dimmed' : ''}`,
-                role: 'button', tabindex: 0,
-                'aria-label': `${node.bookName} ${node.info.sheetName}!${address(node.info)}`
-            });
-            group.appendChild(svgElement('rect', { width: 300, height: 82, rx: 12 }));
-            group.appendChild(svgElement('circle', { cx: 18, cy: 20, r: 4, class: 'node-dot' }));
-            group.appendChild(svgElement('text', { x: 30, y: 24, class: 'node-book' }, clip(node.bookName, 30)));
-            group.appendChild(svgElement('text', { x: 16, y: 47, class: 'node-address' }, clip(`${node.info.sheetName}!${address(node.info)}`, 35)));
-            const detail = node.missing ? '待关联 / 工作表不存在'
-                : node.formula ? node.formula : node.value == null ? '数据区域' : `当前值  ${String(node.value)}`;
-            group.appendChild(svgElement('text', { x: 16, y: 68, class: 'node-formula' }, clip(detail, 38)));
-            group.appendChild(svgElement('title', {}, `${node.filePath || ''}${node.bookName}\n${node.info.sheetName}!${address(node.info)}\n${node.formula || ''}\n${node.value == null ? '' : '当前值：' + node.value}`));
-            const select = () => { selectedId = node.id; showDetails(node); draw(); };
-            group.addEventListener('click', select);
-            group.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); select(); } });
-            canvas.appendChild(group);
-        }
-        document.getElementById('graph-count').textContent = `${nodes.size} 个节点 · ${totalEdges} 条外部引用${edges.length >= 120 ? ' · 已限制展示数量' : ''}`;
-        const empty = document.getElementById('graph-empty');
-        empty.hidden = nodes.size > 0;
-        document.getElementById('graph-zoom').textContent = `${Math.round(zoom * 100)}%`;
+        modeButton.textContent = view === 'overview' ? '查看单元格明细' : '返回依赖总览';
+        view === 'overview' ? drawOverview(references) : drawDetails(references);
     }
-
-    function showDetails(node) {
-        const host = document.getElementById('graph-details');
-        host.replaceChildren();
-        const label = document.createElement('strong');
-        label.textContent = `${node.filePath || ''}${node.bookName} · ${node.info.sheetName}!${address(node.info)}`;
-        const formula = document.createElement('code');
-        formula.textContent = node.formula || (node.missing ? '请在主页面关联源工作簿，并检查工作表名称。' : '源数据区域');
-        const value = document.createElement('span');
-        value.textContent = node.value == null ? '' : `当前值：${String(node.value)}`;
-        host.append(label, formula, value);
-        if (!node.missing) {
-            const button = document.createElement('button');
-            button.textContent = '定位到工作表 ↗';
-            button.addEventListener('click', () => {
-                expandBook(node.key);
-                const workbook = workbooks[node.key];
-                workbook.setActiveSheet(node.info.sheetName);
-                const sheet = workbook.getActiveSheet();
-                const row = Math.max(0, node.info.row), col = Math.max(0, node.info.col);
-                sheet.setSelection(row, col, node.info.rowCount > 0 ? node.info.rowCount : 1, node.info.colCount > 0 ? node.info.colCount : 1);
-                sheet.showCell(row, col, 0, 0);
-                dialog.close();
-                workbook.focus();
-            });
-            host.appendChild(button);
-        }
-    }
-
-    document.getElementById('show-reference-graph').addEventListener('click', () => {
-        dialog.showModal();
+    function fitOverview() {
+        const viewport = canvas.parentElement;
+        const box = canvas.viewBox.baseVal;
+        zoom = Math.min(1, (viewport.clientWidth - 30) / box.width, (viewport.clientHeight - 40) / box.height);
         draw();
-    });
+    }
+    document.getElementById('show-reference-graph').addEventListener('click', () => { dialog.showModal(); draw(); if (view === 'overview') fitOverview(); });
     document.getElementById('close-reference-graph').addEventListener('click', () => dialog.close());
-    filter.addEventListener('change', () => { selectedId = null; draw(); });
+    modeButton.addEventListener('click', () => { view = view === 'overview' ? 'details' : 'overview'; zoom = 1; page = 0; selected = null; draw(); if (view === 'overview') fitOverview(); });
+    filter.addEventListener('change', () => { view = 'details'; zoom = 1; page = 0; selected = null; draw(); });
+    document.getElementById('graph-prev').addEventListener('click', () => { page = Math.max(0, page - 1); selected = null; draw(); });
+    moreButton.addEventListener('click', () => { page++; selected = null; draw(); });
     document.getElementById('zoom-in').addEventListener('click', () => { zoom = Math.min(1.5, zoom + .1); draw(); });
     document.getElementById('zoom-out').addEventListener('click', () => { zoom = Math.max(.5, zoom - .1); draw(); });
-    document.getElementById('graph-reset').addEventListener('click', () => { zoom = 1; selectedId = null; draw(); });
+    document.getElementById('graph-reset').addEventListener('click', () => { zoom = 1; page = 0; selected = null; view = 'overview'; filter.value = ''; draw(); fitOverview(); });
     return {
         update(refs) {
             references = refs;
             const selected = filter.value;
-            filter.replaceChildren(new Option('全部工作簿', ''));
-            for (const ref of refs) filter.appendChild(new Option(ref.name, ref.name + '|' + (ref.filePath || '')));
+            filter.replaceChildren(new Option('全部可见工作簿', ''));
+            for (const key of keys) if (refs.some(ref => ref.targetId === key)) filter.append(new Option(bookFromName(key), key));
             filter.value = [...filter.options].some(option => option.value === selected) ? selected : '';
             if (dialog.open) draw();
         }
