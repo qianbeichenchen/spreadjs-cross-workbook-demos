@@ -10,6 +10,28 @@ try {
     page.on('pageerror', error => errors.push(error.message));
     await page.goto('http://127.0.0.1:8096/');
     await page.waitForFunction(() => window.crossWorkbookDemo || document.querySelector('#connection-status')?.textContent === '请上传一套工作簿，或加载示例');
+    await page.route('**/api/suites/*/session', async route => {
+        const response = await route.fetch();
+        const body = await response.json();
+        delete body.allowedBookIds;
+        await route.fulfill({ response, json: body });
+    });
+    await page.getByRole('button', { name: '载入三本示例' }).click();
+    await page.waitForFunction(() => new URL(location.href).searchParams.has('suite'));
+    await page.waitForFunction(() => window.crossWorkbookDemo?.visibleBooks?.length === 3);
+    assert.equal(await page.locator('#workbooks > details').count(), 3);
+    assert.match(await page.locator('#connection-status').innerText(), /旧版服务兼容模式/);
+    console.log('PASS: sample button renders three workbooks with an older session response');
+    const savedSuiteCount = await page.evaluate(async () => (await (await fetch('/api/suites')).json()).length);
+    const suiteLabels = await page.locator('#suite-select option').allTextContents();
+    assert.equal(new Set(suiteLabels).size, suiteLabels.length, 'saved-suite options should not repeat');
+    await page.getByRole('button', { name: '载入三本示例' }).click();
+    await page.waitForFunction(() => window.crossWorkbookDemo?.visibleBooks?.length === 3);
+    assert.equal(await page.evaluate(async () => (await (await fetch('/api/suites')).json()).length), savedSuiteCount, 'loading the built-in sample should reuse its existing suite');
+    console.log('PASS: sample reuse and duplicate suite options are deduplicated');
+    await page.unrouteAll();
+    await page.goto('http://127.0.0.1:8096/');
+    await page.waitForFunction(() => window.crossWorkbookDemo || document.querySelector('#connection-status')?.textContent === '请上传一套工作簿，或加载示例');
     await page.locator('#files').setInputFiles(['Book1.xlsx', 'Book2.xlsx', 'Book3.xlsx'].map(name => path.join(__dirname, 'public', 'samples', name)));
     await page.getByRole('button', { name: '上传一套 Excel' }).click();
     await page.waitForFunction(() => new URL(location.href).searchParams.has('suite'));

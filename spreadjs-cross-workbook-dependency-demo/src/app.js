@@ -54,6 +54,12 @@ document.getElementById('files').onchange = async event => {
 document.getElementById('load-sample').onclick = async () => {
     document.getElementById('load-sample').disabled = true;
     try {
+        const sampleNames = ['Book1.xlsx', 'Book2.xlsx', 'Book3.xlsx'];
+        const existing = await request('/api/suites');
+        const sample = existing
+            .filter(item => item.name === '财务预算示例' && JSON.stringify(item.books.map(book => book.name).sort()) === JSON.stringify(sampleNames.slice().sort()))
+            .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
+        if (sample) { navigate(sample.id); return; }
         const books = [];
         for (const name of ['Book1', 'Book2', 'Book3']) {
             const response = await fetch(`./samples/${name}.ssjson`); if (!response.ok) throw new Error('示例文件读取失败');
@@ -73,11 +79,19 @@ role.onchange = () => navigate(suite.id, role.value);
 async function start() {
     const suites = await request('/api/suites');
     selector.replaceChildren(new Option('选择已保存的套表', ''));
-    for (const item of suites.slice().reverse()) selector.append(new Option(`${item.name}（${item.books.length} 本）`, item.id));
+    const uniqueSuites = new Map();
+    for (const item of suites.slice().sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))) {
+        const signature = JSON.stringify([item.name, item.books.map(book => book.name.toLowerCase()).sort()]);
+        if (!uniqueSuites.has(signature)) uniqueSuites.set(signature, item);
+    }
+    for (const item of uniqueSuites.values()) selector.append(new Option(`${item.name}（${item.books.length} 本）`, item.id));
     const selected = params.get('suite') || suites.at(-1)?.id;
     if (!selected) { status.textContent = '请上传一套工作簿，或加载示例'; return; }
     suite = await request(`/api/suites/${selected}`); selector.value = suite.id;
     user = await api('session', 'POST', { userId: params.get('user') || suite.users[0].id });
+    const legacySession = !Array.isArray(user.allowedBookIds);
+    // Older servers omit the dependency-based visibility list. Keep the demo usable until restarted.
+    if (legacySession) user.allowedBookIds = suite.books.map(book => book.id);
     role.replaceChildren(...suite.users.map(item => new Option(`${item.name} · ${suite.books.find(book => book.id === item.bookId).name}`, item.id)));
     role.value = user.id; role.disabled = false;
     document.getElementById('audit-toggle').disabled = false;
@@ -108,14 +122,14 @@ async function start() {
     events.addEventListener('suite', event => {
         const updated = JSON.parse(event.data);
         const access = updated.users.find(item => item.id === user.id)?.allowedBookIds || [];
-        if (access.slice().sort().join('|') !== user.allowedBookIds.slice().sort().join('|')) { location.reload(); return; }
+        if (!legacySession && access.slice().sort().join('|') !== user.allowedBookIds.slice().sort().join('|')) { location.reload(); return; }
         suite = updated; visibleSuite.bindings = updated.bindings; dependencies.updateBindings(updated.bindings); audit.updateState(updated.audit);
     });
     events.addEventListener('audit', () => audit.load().catch(console.error));
-    events.onopen = () => { status.textContent = `已连接 · 可访问 ${visibleBooks.length}/${suite.books.length} 本 · ${user.name}`; audit.load().catch(console.error); };
+    events.onopen = () => { status.textContent = legacySession ? `旧版服务兼容模式 · 当前显示整套 ${suite.books.length} 本工作簿，请重启服务启用引用范围` : `已连接 · 可访问 ${visibleBooks.length}/${suite.books.length} 本 · ${user.name}`; audit.load().catch(console.error); };
     events.onerror = () => { status.textContent = '连接中断，正在重连'; };
     window.addEventListener('resize', () => visibleBooks.forEach(book => { if (document.getElementById(`${book.id}-panel`).open) workbooks[book.id].refresh(); }));
-    status.textContent = `已连接 · 可访问 ${visibleBooks.length}/${suite.books.length} 本 · ${user.name}`;
+    if (!legacySession) status.textContent = `已连接 · 可访问 ${visibleBooks.length}/${suite.books.length} 本 · ${user.name}`;
     window.crossWorkbookDemo = { workbooks, connectionByKey, dependencies, audit, suite, user, visibleBooks, importFiles, api, expandBook };
 }
 start().catch(error => { console.error(error); status.textContent = error.message; });
