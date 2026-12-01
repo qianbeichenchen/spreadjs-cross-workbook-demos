@@ -2,7 +2,7 @@ import * as GC from '@grapecity-software/spread-sheets';
 import '@grapecity-software/spread-sheets-collaboration-addon';
 import '@grapecity-software/spread-sheets-io';
 import '@grapecity-software/spread-sheets/styles/gc.spread.sheets.excel2013white.css';
-import '../public/styles.css';
+
 import { connectWorkbook } from './collaboration.js';
 import { enableDependencies } from './dependencies.js';
 import { enableAudit } from './audit.js';

@@ -1,6 +1,6 @@
 import * as GC from '@grapecity-software/spread-sheets';
 import { createReferenceGraph } from './reference-graph.js';
-import '../public/dependencies.css';
+
 
 export function enableDependencies(workbooks, suite, user, api, expandBook) {
     let bindings = suite.bindings;

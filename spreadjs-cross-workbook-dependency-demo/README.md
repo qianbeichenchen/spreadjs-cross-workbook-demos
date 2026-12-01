@@ -13,7 +13,7 @@ npm ci
 npm start
 ```
 
-打开 <http://127.0.0.1:8096>。仅构建前端运行 `npm run build`。可用 `PORT` 修改端口，用 `DATA_DIR` 指定数据保存目录；默认保存到项目下 `data/budget.sqlite`，无需单独初始化数据库。
+打开 <http://127.0.0.1:8096>。仅构建前端运行 `npm run build`。构建同时生成 SpreadJS 独立样式文件；页面在首屏直接加载 CSS，刷新时无需等待主脚本执行即可显示布局和样式。可用 `PORT` 修改端口，用 `DATA_DIR` 指定数据保存目录；默认保存到项目下 `data/budget.sqlite`，无需单独初始化数据库。
 
 ## 使用
 

@@ -11,6 +11,6 @@ module.exports = {
     },
     devtool: 'source-map',
     module: {
-        rules: [{ test: /\.css$/i, use: ['style-loader', 'css-loader'] }]
+        rules: [{ test: /\.css$/i, type: 'asset/resource', generator: { filename: '[name][ext]' } }]
     }
 };
