@@ -10,7 +10,6 @@ import { enableAudit } from './audit.js';
 const params = new URLSearchParams(location.search);
 const status = document.getElementById('connection-status');
 const role = document.getElementById('role');
-const selector = document.getElementById('suite-select');
 const workbooks = {}, connectionByKey = {};
 let suite, user, dependencies, audit;
 async function request(url, method = 'GET', data) {
@@ -42,7 +41,7 @@ async function importFiles(files) {
             });
         } finally { workbook.destroy(); }
     }
-    await publish(books, document.getElementById('suite-name').value.trim() || `财务预算 ${new Date().toLocaleDateString('zh-CN')}`);
+    await publish(books, `财务预算 ${new Date().toLocaleDateString('zh-CN')}`);
 }
 document.getElementById('upload').onclick = () => document.getElementById('files').click();
 document.getElementById('files').onchange = async event => {
@@ -73,21 +72,13 @@ document.getElementById('load-sample').onclick = async () => {
         await publish(books, '财务预算示例');
     } catch (error) { console.error(error); status.textContent = error.message; document.getElementById('load-sample').disabled = false; }
 };
-selector.onchange = () => navigate(selector.value);
 role.onchange = () => navigate(suite.id, role.value);
 
 async function start() {
     const suites = await request('/api/suites');
-    selector.replaceChildren(new Option('选择已保存的套表', ''));
-    const uniqueSuites = new Map();
-    for (const item of suites.slice().sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))) {
-        const signature = JSON.stringify([item.name, item.books.map(book => book.name.toLowerCase()).sort()]);
-        if (!uniqueSuites.has(signature)) uniqueSuites.set(signature, item);
-    }
-    for (const item of uniqueSuites.values()) selector.append(new Option(`${item.name}（${item.books.length} 本）`, item.id));
     const selected = params.get('suite') || suites.at(-1)?.id;
-    if (!selected) { status.textContent = '请上传一套工作簿，或加载示例'; return; }
-    suite = await request(`/api/suites/${selected}`); selector.value = suite.id;
+    if (!selected) { status.textContent = '请上传一套工作簿，或点击“示例文件”'; return; }
+    suite = await request(`/api/suites/${selected}`);
     user = await api('session', 'POST', { userId: params.get('user') || suite.users[0].id });
     const legacySession = !Array.isArray(user.allowedBookIds);
     // Older servers omit the dependency-based visibility list. Keep the demo usable until restarted.
