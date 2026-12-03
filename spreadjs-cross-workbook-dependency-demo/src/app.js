@@ -10,6 +10,7 @@ import { enableAudit } from './audit.js';
 const params = new URLSearchParams(location.search);
 const status = document.getElementById('connection-status');
 const role = document.getElementById('role');
+const resetButton = document.getElementById('reset-data');
 const workbooks = {}, connectionByKey = {};
 let suite, user, dependencies, audit;
 async function request(url, method = 'GET', data) {
@@ -73,10 +74,22 @@ document.getElementById('load-sample').onclick = async () => {
     } catch (error) { console.error(error); status.textContent = error.message; document.getElementById('load-sample').disabled = false; }
 };
 role.onchange = () => navigate(suite.id, role.value);
+resetButton.onclick = async () => {
+    if (!suite || !window.confirm(`重置“${suite.name}”？将恢复整套工作簿的初始导入数据，并清除后续编辑和审计记录。同一套表的其他窗口也会重新加载。此操作不可撤销。`)) return;
+    resetButton.disabled = true;
+    try {
+        await Promise.all(Object.values(connectionByKey).map(connection => connection.flush()));
+        await api('reset', 'POST', {});
+        location.reload();
+    } catch (error) {
+        console.error(error);
+        status.textContent = `重置失败：${error.message}`;
+        resetButton.disabled = false;
+    }
+};
 
 async function start() {
-    const suites = await request('/api/suites');
-    const selected = params.get('suite') || suites.at(-1)?.id;
+    const selected = params.get('suite');
     if (!selected) { status.textContent = '请上传一套工作簿，或点击“示例文件”'; return; }
     suite = await request(`/api/suites/${selected}`);
     user = await api('session', 'POST', { userId: params.get('user') || suite.users[0].id });
@@ -85,6 +98,7 @@ async function start() {
     if (legacySession) user.allowedBookIds = suite.books.map(book => book.id);
     role.replaceChildren(...suite.users.map(item => new Option(`${item.name} · ${suite.books.find(book => book.id === item.bookId).name}`, item.id)));
     role.value = user.id; role.disabled = false;
+    resetButton.disabled = false;
     document.getElementById('audit-toggle').disabled = false;
     document.getElementById('show-audit').disabled = false;
     document.getElementById('show-reference-graph').disabled = false;
@@ -112,6 +126,7 @@ async function start() {
     const events = new EventSource(`/api/suites/${suite.id}/events?token=${encodeURIComponent(user.token)}`);
     events.addEventListener('suite', event => {
         const updated = JSON.parse(event.data);
+        if (updated.books.some(book => suite.books.find(previous => previous.id === book.id)?.docId !== book.docId)) { location.reload(); return; }
         const access = updated.users.find(item => item.id === user.id)?.allowedBookIds || [];
         if (!legacySession && access.slice().sort().join('|') !== user.allowedBookIds.slice().sort().join('|')) { location.reload(); return; }
         suite = updated; visibleSuite.bindings = updated.bindings; dependencies.updateBindings(updated.bindings); audit.updateState(updated.audit);

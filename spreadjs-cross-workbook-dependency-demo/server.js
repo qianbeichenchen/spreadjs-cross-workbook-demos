@@ -4,6 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import sqlite3 from 'sqlite3';
+import { DatabaseSync } from 'node:sqlite';
 import { Server } from '@grapecity-software/js-collaboration';
 import * as OT from '@grapecity-software/js-collaboration-ot';
 import { SqliteDb } from '@grapecity-software/js-collaboration-ot-sqlite';
@@ -40,9 +41,12 @@ class BudgetDb extends SqliteDb {
     commitOp(...args) { return this.enqueue(() => super.commitOp(...args)); }
     commitSnapshot(...args) { return this.enqueue(() => super.commitSnapshot(...args)); }
 }
-const documents = new OT.DocumentServices({ db: new BudgetDb(db) });
+const storage = new BudgetDb(db);
+const documents = new OT.DocumentServices({ db: storage });
 const suites = new Map((await all('SELECT id,data FROM suites')).map(row => [row.id, JSON.parse(row.data)]));
 const streams = new Map();
+const resettingSuites = new Set();
+const activeEdits = new Map();
 const viewOps = new Set([OpType.setActiveSheetId, OpType.setStartSheetIndex, OpType.setTabSelected, OpType.setSheetTabSelected, OpType.updateZoom, OpType.updateTopLeftPosition, OpType.setSelectionPolicyAndUnit]);
 const now = () => new Date().toISOString();
 const saveSuite = suite => run('INSERT INTO suites(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data', [suite.id, JSON.stringify(suite)]);
@@ -89,6 +93,85 @@ function findDocument(id) {
     return null;
 }
 function actor(suite, token) { return suite.users.find(user => user.token === token); }
+
+function snapshotReferences(snapshot) {
+    return Object.values(snapshot.externalReference || {}).filter(reference => reference.option?.name).map(reference => ({
+        name: reference.option.name,
+        filePath: reference.option.path || ''
+    }));
+}
+
+async function ensureReferenceMetadata(suite) {
+    const missing = suite.books.filter(book => !Array.isArray(book.references));
+    if (!missing.length) return;
+    for (const book of missing) {
+        const snapshot = await documents.fetch(book.docId);
+        book.references = snapshotReferences(snapshot.data);
+    }
+    await saveSuite(suite);
+}
+
+// Use a separate SQLite transaction so concurrent requests cannot join the reset.
+function resetTransaction(action) {
+    const connection = new DatabaseSync(path.join(dataDir, 'budget.sqlite'));
+    connection.exec('PRAGMA busy_timeout=10000');
+    try {
+        connection.exec('BEGIN IMMEDIATE');
+        action(connection);
+        connection.exec('COMMIT');
+    } catch (error) {
+        if (connection.isTransaction) connection.exec('ROLLBACK');
+        throw error;
+    } finally { connection.close(); }
+}
+
+function deleteDocuments(connection, ids) {
+    for (const id of ids) {
+        connection.prepare('DELETE FROM operations WHERE doc_id=?').run(id);
+        connection.prepare('DELETE FROM snapshot_fragments WHERE doc_id=?').run(id);
+        connection.prepare('DELETE FROM documents WHERE id=?').run(id);
+    }
+}
+
+async function resetSuite(suite) {
+    if (suites.get(suite.id) !== suite) throw new Error('套表已更新，请刷新后重试');
+    if (resettingSuites.has(suite.id)) throw new Error('当前套表正在重置，请稍后再试');
+    resettingSuites.add(suite.id);
+    const newIds = [];
+    let committed = false;
+    try {
+        await Promise.all([...(activeEdits.get(suite.id) || [])]);
+        const initial = [];
+        for (const book of suite.books) {
+            // Version zero is the original import, retained by the native operation log.
+            const operations = await documents.getOps(book.docId, 0, 1);
+            const snapshot = operations.find(operation => operation.v === 0)?.create?.data;
+            if (!snapshot) throw new Error(`${book.name} 缺少初始导入记录，未重置任何数据`);
+            initial.push(snapshot);
+        }
+        const generation = crypto.randomUUID();
+        const next = { ...suite, audit: null, bindings: {}, resetAt: now(), books: suite.books.map((book, index) => ({
+            ...book, docId: `${suite.id}:${generation}:${book.id}`, references: snapshotReferences(initial[index])
+        })) };
+        for (let index = 0; index < next.books.length; index++) {
+            newIds.push(next.books[index].docId);
+            await documents.submit(next.books[index].docId, { v: 0, create: { type: type.uri, data: initial[index] } });
+        }
+        await storage.enqueue(() => resetTransaction(connection => {
+            connection.prepare('UPDATE suites SET data=? WHERE id=?').run(JSON.stringify(next), suite.id);
+            connection.prepare('DELETE FROM audit WHERE suite_id=?').run(suite.id);
+            deleteDocuments(connection, suite.books.map(book => book.docId));
+        }));
+        committed = true;
+        suites.set(suite.id, next);
+        publish(suite.id, 'suite', publicSuite(next));
+        return publicSuite(next);
+    } finally {
+        try {
+            if (!committed && newIds.length) await storage.enqueue(() => resetTransaction(connection => deleteDocuments(connection, newIds)));
+        } finally { resettingSuites.delete(suite.id); }
+    }
+}
 async function appendAudit(suite, entry, key = crypto.randomUUID()) {
     const result = await run('INSERT OR IGNORE INTO audit(suite_id,event_key,data) VALUES(?,?,?)', [suite.id, key, JSON.stringify(entry)]);
     if (result.changes) publish(suite.id, 'audit', { seq: result.lastID });
@@ -98,10 +181,17 @@ documents.use('submit', async (context, next) => {
     const found = findDocument(context.request.id);
     const user = context.connection.tags.get('user');
     if (!found || !user || found.book.ownerId !== user.id) return next('只能修改分配给当前用户的工作簿');
+    if (resettingSuites.has(found.suite.id)) return next('当前套表正在重置，请等待重新加载');
     if (!context.request.op.op || context.request.op.create || context.request.op.del || context.request.op.restore) return next('不允许替换或删除共享工作簿');
     const ops = context.request.op.op.ops;
     if (!Array.isArray(ops) || ops.some(op => viewOps.has(op.type) || op.type === OpType.updateExternalReference)) return next('浏览状态和外链缓存不提交到共享数据');
-    await next();
+    let finish;
+    const done = new Promise(resolve => { finish = resolve; });
+    if (!activeEdits.has(found.suite.id)) activeEdits.set(found.suite.id, new Set());
+    const edits = activeEdits.get(found.suite.id);
+    edits.add(done);
+    try { await next(); }
+    finally { edits.delete(done); finish(); if (!edits.size) activeEdits.delete(found.suite.id); }
 });
 documents.use('commit', async (context, next) => {
     const found = findDocument(context.request.id);
@@ -158,6 +248,8 @@ const httpServer = http.createServer(async (req, res) => {
         if (parts[0] === 'api' && parts[1] === 'suites' && parts[2]) {
             const suite = suites.get(parts[2]);
             if (!suite) return json(res, 404, { error: '套表不存在' });
+            if (resettingSuites.has(suite.id)) return json(res, 409, { error: '当前套表正在重置，请稍后再试' });
+            await ensureReferenceMetadata(suite);
             const action = parts[3];
             if (!action && req.method === 'GET') return json(res, 200, publicSuite(suite));
             if (action === 'session' && req.method === 'POST') {
@@ -199,6 +291,8 @@ const httpServer = http.createServer(async (req, res) => {
             const user = actor(suite, req.headers['x-demo-token']);
             if (!user) return json(res, 403, { error: '用户会话无效，请刷新页面' });
             const input = await body(req);
+            if (resettingSuites.has(suite.id) || suites.get(suite.id) !== suite) return json(res, 409, { error: '套表正在重置或已更新，请刷新后重试' });
+            if (action === 'reset' && req.method === 'POST') return json(res, 200, await resetSuite(suite));
             if (action === 'bindings' && req.method === 'PUT') {
                 const book = suite.books.find(book => book.id === input.bookId);
                 if (!book || book.ownerId !== user.id) return json(res, 403, { error: '只能设置本人工作簿的外部引用关联' });
