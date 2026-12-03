@@ -21,6 +21,19 @@
 .reference-dialog button:hover { color: white; border-color: #9380fa; background: #2c2c4c; }
 #close-reference-graph { width: 34px; font-size: 21px; padding: 0; }
 .graph-toolbar { display: flex; align-items: center; gap: 9px; padding: 14px 30px; font-size: 11px; }
+.impact-query { padding: 14px 30px; border-bottom: 1px solid #ffffff12; font-size: 12px; }
+#impact-form { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; }
+#impact-form label { display: flex; flex-direction: column; gap: 5px; color: #aeb7d2; }
+#impact-form select { max-width: 260px; }
+#impact-address { width: 95px; height: 32px; padding: 0 9px; border: 1px solid #383d57; border-radius: 7px; background: #20243a; color: #edf0ff; }
+#impact-summary { margin: 12px 0 5px; color: #e3dcff; }
+.impact-note { margin: 5px 0; color: #96a3bb; font-size: 11px; line-height: 1.6; }
+#impact-warnings { margin: 7px 0; padding-left: 20px; color: #efc17c; }
+#impact-results { max-height: 210px; overflow: auto; padding-left: 24px; margin: 10px 0 0; }
+#impact-results li { padding: 7px 0; border-top: 1px solid #ffffff10; }
+#impact-results strong, #impact-results code, #impact-results span { display: block; margin: 3px 0; overflow-wrap: anywhere; }
+#impact-results code { color: #81d3bf; line-height: 1.7; }
+#impact-results span { color: #aeb7d2; font-size: 11px; }
 #graph-count { color: #969fbd; margin-right: auto; }
 .graph-legend { color: #8fa6b7; font-size: 10px; }
 .graph-legend i { display: inline-block; width: 6px; height: 6px; margin: 0 5px 0 12px; border-radius: 50%; background: #53d6bc; }
@@ -51,4 +64,4 @@
 #graph-details button { margin-left: auto; }
 @keyframes flow { to { stroke-dashoffset: -24; } }
 @media (prefers-reduced-motion: reduce) { .external-edge { animation: none; } }
-@media (max-width: 760px) { .graph-heading, .graph-toolbar, #graph-details { padding: 15px; } .graph-toolbar { flex-wrap: wrap; } .graph-legend { display: none; } .panel-tools { gap: 7px; } #dependencies-toolbar { padding: 10px 12px; } }
+@media (max-width: 760px) { .graph-heading, .graph-toolbar, .impact-query, #graph-details { padding: 15px; } .graph-toolbar { flex-wrap: wrap; } .graph-legend { display: none; } .panel-tools { gap: 7px; } #dependencies-toolbar { padding: 10px 12px; } }

@@ -1,3 +1,5 @@
+import { traceCellImpact, parseCellAddress, formatCellAddress } from './reference-analysis.js';
+
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const svg = (name, attributes = {}, text) => {
     const element = document.createElementNS(SVG_NS, name);
@@ -29,6 +31,49 @@ export function createReferenceGraph(workbooks, resolveSource, bookNames, expand
     let references = [], view = 'overview', page = 0, zoom = 1, selected = null;
     const keys = Object.keys(workbooks);
     const bookFromName = id => bookNames[id] || id;
+
+    const sourceBookSelect = document.getElementById('impact-source-book');
+    const sourceSheetSelect = document.getElementById('impact-source-sheet');
+    const targetBookSelect = document.getElementById('impact-target-book');
+    const impactSummary = document.getElementById('impact-summary');
+    const impactResults = document.getElementById('impact-results');
+    const impactWarnings = document.getElementById('impact-warnings');
+    let hasQuery = false, hasDefaultTarget = false;
+    sourceBookSelect.replaceChildren(...keys.map(key => new Option(bookFromName(key), key)));
+    targetBookSelect.replaceChildren(...keys.map(key => new Option(bookFromName(key), key)));
+    function updateSourceSheets() {
+        const previous = sourceSheetSelect.value;
+        sourceSheetSelect.replaceChildren(...workbooks[sourceBookSelect.value].sheets.map(sheet => new Option(sheet.name(), sheet.name())));
+        if ([...sourceSheetSelect.options].some(option => option.value === previous)) sourceSheetSelect.value = previous;
+    }
+    updateSourceSheets();
+    sourceBookSelect.addEventListener('change', updateSourceSheets);
+    function clearImpact() {
+        impactResults.replaceChildren(); impactResults.hidden = true;
+        impactWarnings.replaceChildren(); impactWarnings.hidden = true;
+    }
+    document.getElementById('impact-form').addEventListener('submit', event => {
+        event.preventDefault(); clearImpact(); hasQuery = true;
+        try {
+            const source = { bookId: sourceBookSelect.value, sheetName: sourceSheetSelect.value, ...parseCellAddress(document.getElementById('impact-address').value) };
+            const result = traceCellImpact(workbooks, references, resolveSource, source, targetBookSelect.value);
+            const describe = cell => `${bookFromName(cell.bookId)} / ${cell.sheetName}!${formatCellAddress(cell)}`;
+            impactSummary.textContent = result.matches.length
+                ? `发现 ${result.matches.length} 个可能受影响的汇总单元格；每个目标展示一条最短路径。`
+                : `未发现 ${describe(source)} 通往 ${bookFromName(targetBookSelect.value)} 的依赖路径。`;
+            for (const warning of result.warnings) { const item = document.createElement('li'); item.textContent = warning; impactWarnings.append(item); }
+            impactWarnings.hidden = !result.warnings.length;
+            for (const match of result.matches.slice(0, 100)) {
+                const item = document.createElement('li');
+                const title = document.createElement('strong'); title.textContent = describe(match.cell);
+                const route = document.createElement('code'); route.textContent = match.path.map(describe).join(' → ');
+                const formula = document.createElement('span'); formula.textContent = match.formula ? `公式：${match.formula}` : '';
+                item.append(title, route, formula); impactResults.append(item);
+            }
+            if (result.matches.length > 100) { const item = document.createElement('li'); item.textContent = '仅展示前 100 个目标；上方数量为本次查询命中的总数。'; impactResults.append(item); }
+            impactResults.hidden = !result.matches.length;
+        } catch (error) { impactSummary.textContent = error.message; }
+    });
 
     function detailsFor() {
         const host = document.getElementById('graph-details'); host.replaceChildren();
@@ -194,6 +239,16 @@ export function createReferenceGraph(workbooks, resolveSource, bookNames, expand
     return {
         update(refs) {
             references = refs;
+            updateSourceSheets();
+            if (!hasDefaultTarget && refs.length) {
+                targetBookSelect.value = keys.find(key => refs.some(ref => ref.targetId === key) && !refs.some(ref => resolveSource(ref) === key)) || refs[0].targetId;
+                sourceBookSelect.value = keys.find(key => key !== targetBookSelect.value) || keys[0];
+                updateSourceSheets(); hasDefaultTarget = true;
+            }
+            if (hasQuery) {
+                clearImpact(); hasQuery = false;
+                impactSummary.textContent = '工作簿内容或引用关系已更新，请重新查询。';
+            }
             const selected = filter.value;
             filter.replaceChildren(new Option('全部可见工作簿', ''));
             for (const key of keys) if (refs.some(ref => ref.targetId === key)) filter.append(new Option(bookFromName(key), key));
