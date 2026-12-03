@@ -96,7 +96,7 @@ export async function connectWorkbook(workbook, book, user, onChange, onError) {
         console.warn(`${prefix} ${event}：恢复快照并通知外链刷新`, { version: sharedDoc.version });
         applying = true;
         try { workbook.collaboration.fromSnapshot(sharedDoc.data); lastApprovedSnapshot = workbook.collaboration.toSnapshot(); } finally { applying = false; }
-        onChange(book.id);
+        onChange(book.id, { restore: true });
     });
     const permission = { mode: book.ownerId === user.id ? 0 : 1, viewModePermissions: 1 };
     workbook.collaboration.setPermission(permission);

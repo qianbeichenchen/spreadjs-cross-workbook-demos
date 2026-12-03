@@ -119,7 +119,7 @@ async function start() {
         panel.addEventListener('toggle', () => { if (panel.open) workbooks[book.id].refresh(); });
     }
     for (const book of visibleBooks) {
-        connectionByKey[book.id] = await connectWorkbook(workbooks[book.id], book, user, key => dependencies?.schedule(key), error => { console.error(error); status.textContent = `同步异常：${error.message || error}`; });
+        connectionByKey[book.id] = await connectWorkbook(workbooks[book.id], book, user, (key, options) => dependencies?.schedule(key, options), error => { console.error(error); status.textContent = `同步异常：${error.message || error}`; });
     }
     dependencies = enableDependencies(workbooks, suite, user, api, expandBook);
     audit = enableAudit(visibleSuite, user, api, workbooks, connectionByKey);
