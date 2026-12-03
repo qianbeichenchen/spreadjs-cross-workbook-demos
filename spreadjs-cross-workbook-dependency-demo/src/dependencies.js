@@ -8,6 +8,8 @@ export function enableDependencies(workbooks, suite, user, api, expandBook) {
     const names = Object.fromEntries(suite.books.map(book => [book.id, book.name]));
     const dirty = new Set(keys);
     let timer, refreshing = false, signatures = new Map(), lastRefs = [];
+    const logPrefix = `[外链 ${user.id}]`;
+    let refreshSequence = 0;
     const graph = createReferenceGraph(workbooks, resolveSource, names, expandBook);
     const bindingKey = ref => JSON.stringify([ref.targetId, ref.name, ref.filePath || '']);
     function resolveBook(ref) {
@@ -73,8 +75,17 @@ export function enableDependencies(workbooks, suite, user, api, expandBook) {
         graph.update(refs);
     }
     function refreshExternalReferences(changed = keys) {
-        if (refreshing) { changed.forEach(key => dirty.add(key)); return; }
+        if (refreshing) {
+            changed.forEach(key => dirty.add(key));
+            console.debug(`${logPrefix} 刷新中，合并待处理工作簿`, { changed: changed.map(key => names[key]) });
+            return;
+        }
         refreshing = true;
+        const batchId = ++refreshSequence;
+        const batchStarted = performance.now();
+        let stage = '读取引用关系';
+        let failedStage;
+        console.groupCollapsed(`${logPrefix} 刷新 #${batchId} · ${changed.map(key => names[key]).join(', ')}`);
         try {
             const refs = discoverReferences(); lastRefs = refs;
             const dependencies = new Map(keys.map(key => [key, new Set()]));
@@ -98,6 +109,10 @@ export function enableDependencies(workbooks, suite, user, api, expandBook) {
             }
             const spread = [...affected];
             for (let i = 0; i < spread.length; i++) for (const target of downstream.get(spread[i]) || []) if (!affected.has(target)) { affected.add(target); spread.push(target); }
+            console.log(`${logPrefix} 刷新计划`, {
+                batchId, changed: changed.map(key => names[key]), affected: [...affected].map(key => names[key]),
+                order: order.map(key => names[key]), blocked: keys.filter(key => !order.includes(key)).map(key => names[key]), references: refs.length
+            });
             const jsonByKey = new Map();
             for (const key of order) {
                 if (!affected.has(key)) continue;
@@ -108,18 +123,58 @@ export function enableDependencies(workbooks, suite, user, api, expandBook) {
                     try {
                         for (const ref of updates) {
                             const sourceId = resolveSource(ref);
-                            if (!jsonByKey.has(sourceId)) { workbooks[sourceId].calculate(GC.Spread.Sheets.CalculationType.regular); jsonByKey.set(sourceId, workbooks[sourceId].toJSON()); }
+                            if (!jsonByKey.has(sourceId)) {
+                                stage = `${names[sourceId]} calculate(regular)`;
+                                let started = performance.now();
+                                workbooks[sourceId].calculate(GC.Spread.Sheets.CalculationType.regular);
+                                console.log(`${logPrefix} 源工作簿 calculate(regular) 完成`, { batchId, source: names[sourceId], ms: +(performance.now() - started).toFixed(2) });
+                                stage = `${names[sourceId]} toJSON`;
+                                console.log(`${logPrefix} toJSON 开始`, { batchId, source: names[sourceId] });
+                                started = performance.now();
+                                const data = workbooks[sourceId].toJSON();
+                                jsonByKey.set(sourceId, data);
+                                console.log(`${logPrefix} toJSON 完成`, { batchId, source: names[sourceId], sheets: Object.keys(data.sheets || {}).length, ms: +(performance.now() - started).toFixed(2) });
+                            } else console.debug(`${logPrefix} 复用本轮 toJSON`, { batchId, source: names[sourceId] });
+                            stage = `${names[key]} updateExternalReference(${ref.name})`;
+                            const started = performance.now();
                             target.updateExternalReference(ref.name, jsonByKey.get(sourceId), ref.filePath, false);
+                            console.log(`${logPrefix} updateExternalReference 完成`, { batchId, source: names[sourceId], target: names[key], reference: ref.name, items: ref.items.length, ms: +(performance.now() - started).toFixed(2) });
                         }
-                    } finally { target.resumeCalcService(true); }
-                } else target.calculate(GC.Spread.Sheets.CalculationType.regular);
+                    } catch (error) {
+                        failedStage = stage;
+                        throw error;
+                    } finally {
+                        stage = `${names[key]} resumeCalcService(true)`;
+                        let started = performance.now();
+                        target.resumeCalcService(true);
+                        console.log(`${logPrefix} resumeCalcService(true) 完成`, { batchId, target: names[key], ms: +(performance.now() - started).toFixed(2) });
+                        stage = `${names[key]} repaint`;
+                        started = performance.now();
+                        target.repaint();
+                        console.log(`${logPrefix} repaint 完成`, { batchId, target: names[key], ms: +(performance.now() - started).toFixed(2) });
+                    }
+
+                } else {
+                    stage = `${names[key]} calculate(regular)`;
+                    const started = performance.now();
+                    target.calculate(GC.Spread.Sheets.CalculationType.regular);
+                    console.log(`${logPrefix} calculate(regular) 完成`, { batchId, workbook: names[key], ms: +(performance.now() - started).toFixed(2) });
+                }
             }
             signatures = nextSignatures;
             render(refs, keys.filter(key => !order.includes(key)));
-        } finally { refreshing = false; }
+        } catch (error) {
+            console.error(`${logPrefix} 刷新失败`, { batchId, stage: failedStage || stage, error });
+            throw error;
+        } finally {
+            refreshing = false;
+            console.log(`${logPrefix} 刷新结束`, { batchId, ms: +(performance.now() - batchStarted).toFixed(2) });
+            console.groupEnd();
+        }
     }
     function schedule(key) {
         if (key) dirty.add(key);
+        console.log(`${logPrefix} schedule`, { source: key ? names[key] : '引用关联/待处理变更', delayMs: 40, pending: [...dirty].map(id => names[id]) });
         clearTimeout(timer);
         timer = setTimeout(() => { const changed = [...dirty]; dirty.clear(); refreshExternalReferences(changed); }, 40);
     }
