@@ -1,6 +1,8 @@
-**/node_modules/
-**/licenses.local.cjs
-**/public/app.bundle.js
-**/public/app.bundle.js.map
-.local-backup/
+/node_modules/
+/licenses.local.cjs
+/public/app.bundle.js
+/public/app.bundle.js.map
 *.log
+/data/
+/verification.json
+/public/gc.spread.sheets.excel2013white.css

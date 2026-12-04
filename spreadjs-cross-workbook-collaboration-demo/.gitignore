@@ -1,5 +1,0 @@
-node_modules/
-licenses.local.cjs
-public/app.bundle.js
-public/app.bundle.js.map
-*.log
