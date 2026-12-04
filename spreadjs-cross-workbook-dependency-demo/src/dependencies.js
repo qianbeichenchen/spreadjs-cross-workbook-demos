@@ -1,5 +1,8 @@
 import * as GC from '@grapecity-software/spread-sheets';
 import { createReferenceGraph } from './reference-graph.js';
+import { collectReferenceValues, sameReferenceValues } from './external-values.js';
+import { buildSourceFootprint, classifyChanges, mightAffectSource } from './source-impact.js';
+import { formatCellAddress } from './reference-analysis.js';
 
 
 export function enableDependencies(workbooks, suite, user, api, expandBook) {
@@ -8,9 +11,11 @@ export function enableDependencies(workbooks, suite, user, api, expandBook) {
     const names = Object.fromEntries(suite.books.map(book => [book.id, book.name]));
     const dirty = new Set();
     const restored = new Set();
+    const pendingOps = new Map(), footprintCache = new Map();
     let timer, refreshing = false, signatures = new Map(), lastRefs = [];
     const logPrefix = `[外链 ${user.id}]`;
     let refreshSequence = 0;
+    const valueCache = new Map(), valueIssues = new Map();
     const graph = createReferenceGraph(workbooks, resolveSource, names, expandBook);
     const bindingKey = ref => JSON.stringify([ref.targetId, ref.name, ref.filePath || '']);
     function resolveBook(ref) {
@@ -73,9 +78,10 @@ export function enableDependencies(workbooks, suite, user, api, expandBook) {
         document.getElementById('dependency-message').textContent = blocked.length
             ? `检测到循环依赖，暂停刷新相关工作簿：${blocked.map(key => names[key]).join('、')}`
             : unresolved ? `${unresolved} 个链接未完整关联，相关公式可能显示缓存值或错误值` : '引用已关联 · 自动计算';
+        if (valueIssues.size) document.getElementById('dependency-message').textContent += ` · 外链暂未刷新：${[...valueIssues.values()].join('；')}`;
         graph.update(refs);
     }
-    function refreshExternalReferences(changed = keys, restoredTargets = [], reason = '手动刷新') {
+    function refreshExternalReferences(changed = keys, restoredTargets = [], reason = '手动刷新', operations = new Map()) {
         if (refreshing) {
             changed.forEach(key => dirty.add(key));
             restoredTargets.forEach(key => restored.add(key));
@@ -90,6 +96,9 @@ export function enableDependencies(workbooks, suite, user, api, expandBook) {
         console.groupCollapsed(`${logPrefix} 刷新 #${batchId} [${reason}] · ${changed.map(key => names[key]).join(', ')}`);
         try {
             const refs = discoverReferences(); lastRefs = refs;
+            const referenceKeys = new Set(refs.map(bindingKey));
+            for (const key of valueCache.keys()) if (!referenceKeys.has(key)) valueCache.delete(key);
+            for (const key of valueIssues.keys()) if (!referenceKeys.has(key)) valueIssues.delete(key);
             const dependencies = new Map(keys.map(key => [key, new Set()]));
             const downstream = new Map(keys.map(key => [key, new Set()]));
             for (const ref of refs) {
@@ -105,72 +114,107 @@ export function enableDependencies(workbooks, suite, user, api, expandBook) {
             const affected = new Set([...changed, ...restoredTargets]);
             const forceTargets = new Set(restoredTargets);
             const nextSignatures = new Map();
+            const referenceChangedTargets = new Set();
             for (const ref of refs) {
                 const key = bindingKey(ref);
                 const signature = JSON.stringify([resolveSource(ref), ref.items, missingSheets(ref)]);
                 nextSignatures.set(key, signature);
-                if (signatures.get(key) !== signature) affected.add(ref.targetId);
+                if (signatures.get(key) !== signature) { affected.add(ref.targetId); referenceChangedTargets.add(ref.targetId); }
+            }
+            for (const key of changed) {
+                const change = classifyChanges(workbooks[key], operations.get(key));
+                if (change.kind === 'unknown') footprintCache.delete(key);
+                const outgoing = refs.filter(ref => resolveSource(ref) === key);
+                const ranges = outgoing.flatMap(ref => ref.items.flatMap(item => Array.isArray(item.source) ? item.source : [item.source])).filter(Boolean);
+                const signature = JSON.stringify(ranges);
+                let footprint = footprintCache.get(key);
+                if (!footprint || footprint.signature !== signature) {
+                    footprint = { ...buildSourceFootprint(workbooks[key], ranges), signature };
+                    footprintCache.set(key, footprint);
+                }
+                if (!forceTargets.has(key) && !referenceChangedTargets.has(key) && !mightAffectSource(footprint, change)) {
+                    affected.delete(key);
+                    console.log(`${logPrefix} 修改未命中外链依赖，跳过取值`, { batchId, source: names[key], kind: change.kind });
+                }
             }
             const completedSignatures = new Map([...signatures].filter(([key]) => nextSignatures.has(key)));
+            const valueDirty = new Set(affected);
             const spread = [...affected];
             for (let i = 0; i < spread.length; i++) for (const target of downstream.get(spread[i]) || []) if (!affected.has(target)) { affected.add(target); spread.push(target); }
             console.log(`${logPrefix} 刷新计划`, {
                 batchId, reason, changed: changed.map(key => names[key]), affected: [...affected].map(key => names[key]),
                 order: order.map(key => names[key]), blocked: keys.filter(key => !order.includes(key)).map(key => names[key]), references: refs.length
             });
-            const jsonByKey = new Map();
+            const calculated = new Set();
             for (const key of order) {
                 if (!affected.has(key)) continue;
                 const target = workbooks[key];
                 const candidates = refs.filter(ref => ref.targetId === key && resolveSource(ref) && !missingSheets(ref).length);
-                const updates = candidates.filter(ref => affected.has(resolveSource(ref))
+                const candidatesToRead = candidates.filter(ref => valueDirty.has(resolveSource(ref))
                     || forceTargets.has(key)
                     || signatures.get(bindingKey(ref)) !== nextSignatures.get(bindingKey(ref)));
-                const skipped = candidates.filter(ref => !updates.includes(ref));
+                const skipped = candidates.filter(ref => !candidatesToRead.includes(ref));
                 if (skipped.length) console.log(`${logPrefix} 跳过未变化来源`, { batchId, target: names[key], references: skipped.map(ref => ref.name) });
+                const updates = [];
+                for (const ref of candidatesToRead) {
+                    const sourceId = resolveSource(ref), refKey = bindingKey(ref);
+                    stage = `${names[sourceId]} 读取引用值`;
+                    try {
+                        if (!calculated.has(sourceId)) {
+                            const started = performance.now();
+                            workbooks[sourceId].calculate(GC.Spread.Sheets.CalculationType.minimal);
+                            calculated.add(sourceId);
+                            console.log(`${logPrefix} 源 calculate(minimal) 完成`, { batchId, source: names[sourceId], ms: +(performance.now() - started).toFixed(2) });
+                        }
+                        const started = performance.now();
+                        const collected = collectReferenceValues(workbooks[sourceId], ref);
+                        valueIssues.delete(refKey);
+                        const mustInitialize = forceTargets.has(key) || signatures.get(refKey) !== nextSignatures.get(refKey);
+                        const valuesChanged = !sameReferenceValues(valueCache.get(refKey), collected.values);
+                        console.log(`${logPrefix} 引用值比较`, { batchId, source: names[sourceId], target: names[key], reference: ref.name, readCells: collected.readCount, valuesChanged, mustInitialize, ms: +(performance.now() - started).toFixed(2) });
+                        if (mustInitialize || valuesChanged) updates.push({ ref, ...collected });
+                    } catch (error) {
+                        valueIssues.set(refKey, `${names[key]} → ${ref.name}：${error.message}`);
+                        console.warn(`${logPrefix} 不支持自动取值，未调用 toJSON`, { batchId, reference: ref.name, error: error.message });
+                    }
+                }
                 if (updates.length) {
+                    const dirtyAddresses = new Set();
                     target.suspendCalcService(false);
                     try {
-                        for (const ref of updates) {
+                        for (const { ref, data, values } of updates) {
                             const sourceId = resolveSource(ref);
-                            if (!jsonByKey.has(sourceId)) {
-                                stage = `${names[sourceId]} calculate(regular)`;
-                                let started = performance.now();
-                                workbooks[sourceId].calculate(GC.Spread.Sheets.CalculationType.regular);
-                                console.log(`${logPrefix} 源工作簿 calculate(regular) 完成`, { batchId, source: names[sourceId], ms: +(performance.now() - started).toFixed(2) });
-                                stage = `${names[sourceId]} toJSON`;
-                                console.log(`${logPrefix} toJSON 开始`, { batchId, source: names[sourceId] });
-                                started = performance.now();
-                                const data = workbooks[sourceId].toJSON();
-                                jsonByKey.set(sourceId, data);
-                                console.log(`${logPrefix} toJSON 完成`, { batchId, source: names[sourceId], sheets: Object.keys(data.sheets || {}).length, ms: +(performance.now() - started).toFixed(2) });
-                            } else console.debug(`${logPrefix} 复用本轮 toJSON`, { batchId, source: names[sourceId] });
                             stage = `${names[key]} updateExternalReference(${ref.name})`;
                             const started = performance.now();
-                            target.updateExternalReference(ref.name, jsonByKey.get(sourceId), ref.filePath, false);
-                            completedSignatures.set(bindingKey(ref), nextSignatures.get(bindingKey(ref)));
+                            target.updateExternalReference(ref.name, data, ref.filePath, false);
+                            for (const item of ref.items) {
+                                const address = `'${item.target.sheetName.replaceAll("'", "''")}'!${formatCellAddress(item.target)}`;
+                                dirtyAddresses.add(address);
+                            }
                             const updateReason = forceTargets.has(key) ? '目标快照恢复' : signatures.get(bindingKey(ref)) !== nextSignatures.get(bindingKey(ref)) ? '引用区域/关联初始化或变化' : '来源工作簿变化';
                             console.log(`${logPrefix} updateExternalReference 完成`, { batchId, source: names[sourceId], target: names[key], reference: ref.name, updateReason, items: ref.items.length, ms: +(performance.now() - started).toFixed(2) });
                         }
+                        for (const address of dirtyAddresses) target.calculate(GC.Spread.Sheets.CalculationType.all, address);
+                        console.log(`${logPrefix} 标记受影响的外链公式`, { batchId, target: names[key], cells: dirtyAddresses.size });
                     } catch (error) {
                         failedStage = stage;
                         throw error;
                     } finally {
-                        stage = `${names[key]} resumeCalcService(true)`;
+                        stage = `${names[key]} resumeCalcService(false)`;
                         let started = performance.now();
-                        target.resumeCalcService(true);
-                        console.log(`${logPrefix} resumeCalcService(true) 完成`, { batchId, target: names[key], ms: +(performance.now() - started).toFixed(2) });
+                        target.resumeCalcService(false);
+                        if (target.options.calculationMode === GC.Spread.Sheets.CalculationMode.manual) target.calculate(GC.Spread.Sheets.CalculationType.minimal);
+                        calculated.add(key); valueDirty.add(key);
+                        console.log(`${logPrefix} resumeCalcService(false) 完成`, { batchId, target: names[key], ms: +(performance.now() - started).toFixed(2) });
                         stage = `${names[key]} repaint`;
                         started = performance.now();
                         target.repaint();
                         console.log(`${logPrefix} repaint 完成`, { batchId, target: names[key], ms: +(performance.now() - started).toFixed(2) });
                     }
-
-                } else {
-                    stage = `${names[key]} calculate(regular)`;
-                    const started = performance.now();
-                    target.calculate(GC.Spread.Sheets.CalculationType.regular);
-                    console.log(`${logPrefix} calculate(regular) 完成`, { batchId, workbook: names[key], ms: +(performance.now() - started).toFixed(2) });
+                    for (const { ref, values } of updates) {
+                        valueCache.set(bindingKey(ref), values);
+                        completedSignatures.set(bindingKey(ref), nextSignatures.get(bindingKey(ref)));
+                    }
                 }
             }
             signatures = completedSignatures;
@@ -186,21 +230,28 @@ export function enableDependencies(workbooks, suite, user, api, expandBook) {
             console.groupEnd();
         }
     }
-    function schedule(key, { restore = false } = {}) {
+    function schedule(key, { restore = false, ops } = {}) {
         if (key) dirty.add(key);
+        if (key) {
+            if (!Array.isArray(ops)) pendingOps.set(key, null);
+            else if (!pendingOps.has(key)) pendingOps.set(key, [...ops]);
+            else if (pendingOps.get(key)) pendingOps.get(key).push(...ops);
+        }
         if (restore && key) restored.add(key);
         console.log(`${logPrefix} schedule`, { source: key ? names[key] : '引用关联/待处理变更', restore, delayMs: 40, pending: [...dirty].map(id => names[id]) });
         clearTimeout(timer);
         timer = setTimeout(() => {
             const changed = [...dirty], restoredTargets = [...restored];
+            const operations = new Map(pendingOps); pendingOps.clear();
             dirty.clear(); restored.clear();
-            refreshExternalReferences(changed, restoredTargets, restoredTargets.length ? '快照恢复' : changed.length ? '工作簿变更' : '引用关联变更');
+            refreshExternalReferences(changed, restoredTargets, restoredTargets.length ? '快照恢复' : changed.length ? '工作簿变更' : '引用关联变更', operations);
         }, 40);
     }
     function updateBindings(next) {
         const bindingNames = Object.keys(next);
         if (bindingNames.length === Object.keys(bindings).length && bindingNames.every(name => next[name] === bindings[name])) return;
         bindings = { ...next };
+        footprintCache.clear();
         schedule();
     }
     refreshExternalReferences(keys, [], '初始化');

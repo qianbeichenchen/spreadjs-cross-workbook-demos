@@ -36,7 +36,6 @@ export async function connectWorkbook(workbook, book, user, onChange, onError) {
     const loadStarted = performance.now();
     workbook.collaboration.fromSnapshot(sharedDoc.data);
     console.log(`${prefix} fromSnapshot 完成`, { version: sharedDoc.version, ms: +(performance.now() - loadStarted).toFixed(2) });
-    let lastApprovedSnapshot = workbook.collaboration.toSnapshot();
     let applying = false;
     const pending = new Set();
     workbook.collaboration.onChangeSet(changeSet => {
@@ -50,7 +49,7 @@ export async function connectWorkbook(workbook, book, user, onChange, onError) {
             console.warn(`${prefix} 只读工作簿修改已拦截`, { count: ops.length });
             applying = true;
             queueMicrotask(() => {
-                try { workbook.collaboration.fromSnapshot(lastApprovedSnapshot); }
+                try { workbook.collaboration.fromSnapshot(sharedDoc.data); }
                 finally { applying = false; }
                 onError(new Error('此工作簿分配给其他用户，修改已撤销'));
             });
@@ -62,7 +61,6 @@ export async function connectWorkbook(workbook, book, user, onChange, onError) {
         const task = sharedDoc.submitOp({ ...changeSet, ops }, { source: connection.id });
         pending.add(task);
         task.then(() => {
-            lastApprovedSnapshot = workbook.collaboration.toSnapshot();
             console.log(`${prefix} op 提交成功`, { sendId, version: sharedDoc.version, ms: +(performance.now() - started).toFixed(2) });
         })
             .catch(error => {
@@ -70,32 +68,31 @@ export async function connectWorkbook(workbook, book, user, onChange, onError) {
                 onError(error);
                 return sharedDoc.hardRollback().catch(onError);
             }).finally(() => pending.delete(task));
-        onChange(book.id);
+        onChange(book.id, { ops });
     });
     sharedDoc.on('op', (changeSet, source) => {
-        logOps('收到 op 事件', changeSet.ops, { source });
         if (source === connection.id) {
-            console.debug(`${prefix} 跳过本连接回声`);
+            console.debug(`${prefix} 本地 op 事件，跳过重复应用`, { source });
             return;
         }
+        logOps('收到远程 op', changeSet.ops, { source });
         applying = true;
+        const ops = changeSet.ops.filter(op => !viewOps.has(op.type));
         try {
-            const ops = changeSet.ops.filter(op => !viewOps.has(op.type));
             if (ops.length) {
                 const started = performance.now();
                 workbook.collaboration.applyChangeSet({ ...changeSet, ops });
                 console.log(`${prefix} applyChangeSet 完成`, { count: ops.length, version: sharedDoc.version, ms: +(performance.now() - started).toFixed(2) });
-                lastApprovedSnapshot = workbook.collaboration.toSnapshot();
             }
         } catch (error) { console.error(`${prefix} applyChangeSet 失败`, error); onError(error); sharedDoc.hardRollback().catch(onError); }
         finally { applying = false; }
         console.log(`${prefix} 通知外链刷新`, { bookId: book.id });
-        onChange(book.id);
+        if (ops.length) onChange(book.id, { ops });
     });
     for (const event of ['restore', 'hardRollback']) sharedDoc.on(event, () => {
         console.warn(`${prefix} ${event}：恢复快照并通知外链刷新`, { version: sharedDoc.version });
         applying = true;
-        try { workbook.collaboration.fromSnapshot(sharedDoc.data); lastApprovedSnapshot = workbook.collaboration.toSnapshot(); } finally { applying = false; }
+        try { workbook.collaboration.fromSnapshot(sharedDoc.data); } finally { applying = false; }
         onChange(book.id, { restore: true });
     });
     const permission = { mode: book.ownerId === user.id ? 0 : 1, viewModePermissions: 1 };
